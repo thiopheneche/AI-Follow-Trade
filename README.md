@@ -19,7 +19,7 @@
 
 ## Telegram
 
-用 BotFather 创建机器人并向它发送一条私聊消息。将 `getUpdates` 返回的 `message.chat.id` 填入 `telegram.chat_id`，通过环境变量 `FOLLOWTRADE_TELEGRAM_TOKEN` 提供 Bot Token。绑定后可接收成交、AI 决策和委托回报。
+用 BotFather 创建机器人并向它发送一条私聊消息。将 `getUpdates` 返回的 `message.chat.id` 填入 `telegram.chat_id`，通过环境变量 `FOLLOWTRADE_TELEGRAM_TOKEN` 提供 Bot Token。绑定后可接收成交、AI 决策、委托回报和未下单原因。
 
 | 指令 | 用途 |
 | --- | --- |

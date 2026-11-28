@@ -50,6 +50,14 @@ def format_entry_skip(reason):
         return "已达旧版仓位目标，或本单低于币安最小下单量"
     if reason == "model deadline exceeded":
         return "AI 判决超时"
+    if reason in ("entry expired, feed unavailable or route changed", "entry expired or route changed"):
+        return "入场时效、信号源或交易账户检查未通过（旧版记录）"
+    if reason == "lead position closed or stale entry after exit":
+        return "带单员仓位已平，或该信号早于后续减仓"
+    if reason == "execution route changed":
+        return "执行账户已切换"
+    if reason in ("trader switch pending", "trader switched"):
+        return "带单员正在切换或已切换"
     if reason.startswith("AI skip:"):
         return "AI 建议跳过 · " + reason.removeprefix("AI skip:").strip()
     return reason
@@ -135,16 +143,24 @@ class ExchangeAccount:
                     self.ai_result = signal.identity, decision, None
         return pending
 
-    def entry_enabled(self, store, signal):
+    def entry_blocker(self, store, signal):
         cfg = self.config
         now = now_ms()
+        age = now - signal.time
+        if (signal.portfolio is not None and store.active_trader() != signal.portfolio) or store.get("trader.pending"):
+            return "带单员正在切换或已切换"
+        if store.get("execution.mode") != self.mode or signal.time < int(store.get("execution.selected_at", 0)):
+            return "执行账户已切换，或信号早于切换时间"
+        if age < -5000:
+            return "带单成交时间晚于服务器时间"
+        if age >= cfg.max_age * 1000:
+            return f"入场信号已过期 · 成交后 {age / 1000:.1f} 秒 · 上限 {cfg.max_age} 秒"
+        if store.get("orders.gap"):
+            return "带单成交流水存在轮询缺口"
         last_poll = int(store.get("orders.last_end", 0))
-        return ((signal.portfolio is None or store.active_trader() == signal.portfolio)
-                and not store.get("trader.pending")
-                and store.get("execution.mode") == self.mode and -5000 <= now - signal.time < cfg.max_age * 1000
-                and signal.time >= int(store.get("execution.selected_at", 0)) and not store.get("orders.gap")
-                and now - last_poll <= cfg.poll_seconds * 2_000 + 15_000
-                and store.get("feed_status", "").startswith("正常"))
+        if now - last_poll > cfg.poll_seconds * 2_000 + 15_000 or not store.get("feed_status", "").startswith("正常"):
+            return "带单成交源暂不可用或最近一次轮询已过期"
+        return None
 
     def owned(self, store):
         return {row["symbol"]: row for row in store.db.execute(
@@ -214,8 +230,10 @@ class ExchangeAccount:
             if entry:
                 job = store.db.execute("SELECT result FROM jobs WHERE account=? AND signal=?",
                                        (self.mode, signal.identity)).fetchone()
-                if not self.entry_enabled(store, signal) or not job or job[0] is not None:
-                    store.done(self.mode, signal, "entry expired or route changed")
+                if not job or job[0] is not None:
+                    return
+                if blocker := self.entry_blocker(store, signal):
+                    store.done(self.mode, signal, blocker)
                     return
             attempt = store.db.execute("SELECT COUNT(*) FROM exchange_orders WHERE mode=? AND signal=?",
                                        (self.mode, signal.identity)).fetchone()[0]
@@ -294,7 +312,9 @@ class ExchangeAccount:
             return "account equity not positive"
         if daily and cfg.protective_exits_enabled:
             return "daily loss guard"
-        floor = max(cfg.minimum, as_decimal(rules["MIN_NOTIONAL"]["notional"]))
+        exchange_floor = as_decimal(rules["MIN_NOTIONAL"]["notional"])
+        floor = max(cfg.minimum, exchange_floor)
+        available = as_decimal(asset["availableBalance"])
         exchange_rules = None
         if self.account.strategy == "ai":
             sizing = cfg.sizing_context("ai")
@@ -311,7 +331,7 @@ class ExchangeAccount:
                        "bid": bid, "ask": ask, "account_equity_usdt": equity, "current_side_notional_usdt": notional,
                        "minimum_order_notional_usdt": floor,
                        "gross_notional_usdt": gross, "estimated_margin_usdt": margin,
-                       "available_balance_usdt": as_decimal(asset["availableBalance"]),
+                       "available_balance_usdt": available,
                        "exit_policy": cfg.exit_policy,
                        "existing_leverage_policy": "retain the existing contract leverage for additions"}
             decision = self._model_decision(signal, context)
@@ -342,17 +362,20 @@ class ExchangeAccount:
         if limited:
             desired = min(equity * fraction, equity * cfg.symbol_limit - notional,
                           equity * cfg.gross_limit - gross, (equity * cfg.margin_limit - margin) * leverage,
-                          min(wallet, as_decimal(asset["availableBalance"])) * leverage)
+                          min(wallet, available) * leverage)
         else:
-            desired = min(equity * fraction, as_decimal(asset["availableBalance"]) / (ONE / leverage + cfg.fee))
+            desired = min(equity * fraction, available / (ONE / leverage + cfg.fee))
             if exchange_cap is not None:
                 desired = min(desired, exchange_cap - notional)
         quantity = rounded(min(desired / risk_price, as_decimal(lot["maxQty"])), as_decimal(lot["stepSize"]))
-        if quantity < as_decimal(lot["minQty"]) or quantity * min(limit, bid) < floor:
-            return f"剩余额度或本单金额低于最小下单量 · 合约最低名义金额 {floor:f}"
+        estimated = quantity * min(limit, bid)
+        if quantity < as_decimal(lot["minQty"]) or estimated < floor:
+            return (f"本单金额或数量低于门槛 · 可用余额 {available:.4f} USDT · 本单约 {max(ZERO, estimated):.4f} USDT"
+                    f" · Bot 门槛 {cfg.minimum:f} USDT · 币安门槛 {exchange_floor:f} USDT"
+                    f" · 本单数量 {max(ZERO, quantity):f} · 币安最小数量 {lot['minQty']}")
         if not current:
-            if not self.entry_enabled(store, signal):
-                return "entry expired or route changed"
+            if blocker := self.entry_blocker(store, signal):
+                return blocker
             result = self.client.signed("/fapi/v1/leverage", "POST", symbol=signal.symbol, leverage=leverage)
             if int(result["leverage"]) != leverage:
                 return "Binance leverage or notional limit"
@@ -437,7 +460,8 @@ class ExchangeAccount:
         for signal, seen in pending:
             position = owned.get(signal.symbol)
             if signal.action == "increase":
-                if (signal.symbol, signal.leg) in awaiting_reductions and self.entry_enabled(store, signal):
+                blocker = self.entry_blocker(store, signal)
+                if (signal.symbol, signal.leg) in awaiting_reductions and blocker is None:
                     continue
                 closed = store.has_source_close(signal)
                 source_exits = " AND o.action IN ('decrease','close')" if not self.config.protective_exits_enabled else ""
@@ -445,8 +469,8 @@ class ExchangeAccount:
                                           "WHERE o.mode=? AND s.portfolio=? AND s.symbol=? "
                                           "AND o.action<>'increase' AND o.executed<>'0'" + source_exits,
                                           (self.mode, signal.portfolio or store.active_trader(), signal.symbol)).fetchone()[0]
-                if not self.entry_enabled(store, signal):
-                    result = "entry expired, feed unavailable or route changed"
+                if blocker:
+                    result = blocker
                 elif closed or (newest is not None and signal.time <= newest):
                     result = "lead position closed or stale entry after exit"
                 else:
@@ -478,7 +502,7 @@ class ExchangeAccount:
                 continue
             if result is None:
                 return
-            if signal.action == "increase" and now_ms() - signal.time < self.config.max_age * 1000:
+            if signal.action == "increase":
                 logging.info("Follow skipped mode=%s symbol=%s side=%s order_update_ms=%d "
                              "after_detection_ms=%d reason=%s",
                              self.mode, signal.symbol, signal.leg, signal.time, now_ms() - seen, result)

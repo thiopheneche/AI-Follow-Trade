@@ -5,6 +5,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -119,6 +120,45 @@ class ExecutionTest(TestCase):
         reply = Telegram.reply(self.store, ("fixed",), "/orders", self.cfg.execution)
         self.assertIn("未下单", reply)
         self.assertIn("价格超出入场范围 · 带单成交价 100 · 可成交报价 101.01 · 限价 100.50", reply)
+
+        cfg = replace(self.cfg, telegram=TelegramConfig("123:test", 1, True))
+        bot = Telegram(cfg.telegram)
+        with patch.object(bot, "send", side_effect=ServiceError("Telegram temporarily unavailable")):
+            with self.assertRaises(ServiceError):
+                bot.push_entry_skips(self.store, Event())
+        stop = Event()
+
+        def call(method, body, **_options):
+            if method == "getUpdates":
+                stop.set()
+                return []
+            self.assertEqual(method, "sendMessage")
+
+        with patch.object(bot, "call", side_effect=call) as telegram:
+            bot.serve(cfg, cfg.paper_accounts, stop)
+        messages = [c.args[1]["text"] for c in telegram.call_args_list if c.args[0] == "sendMessage"]
+        self.assertEqual(messages, [reply])
+        with patch.object(bot, "send") as send:
+            bot.push_entry_skips(self.store, Event())
+            send.assert_not_called()
+
+    def test_opening_skip_reports_expiry_and_notional_floor_without_submitting(self):
+        choose_mode(self.store, self.cfg.execution, "demo")
+        expired = self.observe("expired-opening")
+        with patch("followtrade.execution.now_ms", return_value=expired.time + self.cfg.max_age * 1000):
+            self.trader.tick(self.store)
+        self.asset["availableBalance"] = "1"
+        self.observe("small-entry")
+        self.trader.tick(self.store)
+        bot = Telegram(TelegramConfig("123:fake", 1, True))
+        with patch.object(bot, "send") as send:
+            bot.push_entry_skips(self.store, Event())
+        self.assertEqual(self.orders, [])
+        messages = [call.args[0] for call in send.call_args_list]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("入场信号已过期", messages[0])
+        self.assertIn("可用余额 1.0000 USDT", messages[1])
+        self.assertIn("Bot 门槛 10 USDT · 币安门槛 5 USDT", messages[1])
 
     def test_capped_orders_allow_repeated_additions_and_three_times_gross_exposure(self):
         choose_mode(self.store, self.cfg.execution, "demo")
@@ -528,6 +568,10 @@ class ExecutionTest(TestCase):
         statuses = [row[0] for row in self.store.db.execute("SELECT status FROM exchange_orders ORDER BY rowid")]
         self.assertEqual(statuses, ["REJECTED", "FILLED"])
         self.assertFalse(self.store.pending("demo"))
+        bot = Telegram(TelegramConfig("123:fake", 1, True))
+        with patch.object(bot, "send") as send:
+            bot.push_entry_skips(self.store, Event())
+            send.assert_not_called()
 
     def test_waiting_for_model_does_not_block_exchange_close(self):
         choose_mode(self.store, self.cfg.execution, "demo")

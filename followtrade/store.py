@@ -57,6 +57,17 @@ CREATE TABLE IF NOT EXISTS exchange_orders (
     failure TEXT, notified INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS exchange_orders_mode ON exchange_orders(mode, status);
+CREATE TABLE IF NOT EXISTS telegram_entry_skips (
+    account TEXT NOT NULL, signal TEXT NOT NULL,
+    PRIMARY KEY (account, signal), FOREIGN KEY (account, signal) REFERENCES jobs(account, signal)
+);
+CREATE TRIGGER IF NOT EXISTS queue_telegram_entry_skip AFTER UPDATE OF result ON jobs
+WHEN OLD.result IS NULL AND NEW.result IS NOT NULL AND NEW.account IN ('demo','mainnet')
+    AND EXISTS (SELECT 1 FROM signals WHERE identity=NEW.signal AND action='increase')
+    AND NOT EXISTS (SELECT 1 FROM exchange_orders WHERE mode=NEW.account AND signal=NEW.signal)
+BEGIN
+    INSERT OR IGNORE INTO telegram_entry_skips (account, signal) VALUES (NEW.account, NEW.signal);
+END;
 CREATE TABLE IF NOT EXISTS exchange_order_pnl (
     client_id TEXT PRIMARY KEY REFERENCES exchange_orders(client_id),
     filled_at INTEGER NOT NULL, amounts TEXT NOT NULL

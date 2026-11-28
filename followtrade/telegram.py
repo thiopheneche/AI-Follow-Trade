@@ -61,6 +61,15 @@ def format_lead_fill(row, trader):
     )
 
 
+def format_skipped_entry(row):
+    label = MODE_LABELS[row["account"]]
+    direction = {"LONG": "做多", "SHORT": "做空"}[row["leg"]]
+    updated, seen = (datetime.fromtimestamp(row[key] / 1000, UTC_PLUS_8).strftime("%m-%d %H:%M:%S")
+                     for key in ("time", "first_seen"))
+    return (f"[{label}] {row['symbol']} {direction} · 未下单\n"
+            f"带单成交 {updated} · 检测 {seen}（UTC+8）\n{format_entry_skip(row['result'])}")
+
+
 def recent_exchange_results(store):
     orders = store.db.execute(
         "SELECT o.*,s.symbol FROM exchange_orders o JOIN signals s ON s.identity=o.signal "
@@ -68,17 +77,12 @@ def recent_exchange_results(store):
     )
     results = [(row["time"], format_exchange_order(row)) for row in orders]
     skipped = store.db.execute(
-        "SELECT j.account,j.result,s.symbol,s.leg,s.first_seen FROM jobs j JOIN signals s ON s.identity=j.signal "
+        "SELECT j.account,j.result,s.symbol,s.leg,s.time,s.first_seen FROM jobs j JOIN signals s ON s.identity=j.signal "
         "WHERE j.account IN ('demo','mainnet') AND j.result IS NOT NULL AND s.action='increase' "
         "AND NOT EXISTS (SELECT 1 FROM exchange_orders o WHERE o.mode=j.account AND o.signal=j.signal) "
         "ORDER BY s.first_seen DESC, s.time DESC LIMIT 8"
     )
-    for row in skipped:
-        label = MODE_LABELS[row["account"]]
-        direction = {"LONG": "做多", "SHORT": "做空"}[row["leg"]]
-        stamp = datetime.fromtimestamp(row["first_seen"] / 1000, UTC_PLUS_8).strftime("%m-%d %H:%M:%S")
-        reason = format_entry_skip(row["result"])
-        results.append((row["first_seen"], f"[{label}] {row['symbol']} {direction} · 未下单\n{stamp} 检测 · {reason}"))
+    results.extend((row["first_seen"], format_skipped_entry(row)) for row in skipped)
     return "\n\n".join(msg for _, msg in sorted(results, key=lambda item: item[0], reverse=True)[:8]) or "暂无币安委托"
 
 
@@ -195,6 +199,21 @@ class Telegram:
             self.send(format_exchange_order(row))
             with store.transaction():
                 store.db.execute("UPDATE exchange_orders SET notified=1 WHERE client_id=?", (row["client_id"],))
+        return len(pending) == PUSH_BATCH_SIZE
+
+    def push_entry_skips(self, store, stop):
+        pending = store.db.execute(
+            "SELECT q.account,q.signal,j.result,s.symbol,s.leg,s.time,s.first_seen FROM telegram_entry_skips q "
+            "JOIN jobs j ON j.account=q.account AND j.signal=q.signal JOIN signals s ON s.identity=q.signal "
+            "ORDER BY q.rowid LIMIT ?", (PUSH_BATCH_SIZE,),
+        ).fetchall()
+        for row in pending:
+            if stop.is_set():
+                return False
+            self.send(format_skipped_entry(row))
+            with store.transaction():
+                store.db.execute("DELETE FROM telegram_entry_skips WHERE account=? AND signal=?",
+                                 (row["account"], row["signal"]))
         return len(pending) == PUSH_BATCH_SIZE
 
     def push_ai_decisions(self, store, stop):
@@ -335,6 +354,7 @@ class Telegram:
                     has_backlog = self.push_ai_decisions(store, stop) or has_backlog
                     if self.config.push_fills:
                         has_backlog = self.push_exchange_orders(store, stop) or has_backlog
+                        has_backlog = self.push_entry_skips(store, stop) or has_backlog
                         pending = store.db.execute("SELECT * FROM fills WHERE id>? ORDER BY id LIMIT ?",
                                                    (int(last_fill), PUSH_BATCH_SIZE)).fetchall()
                         for row in pending:
