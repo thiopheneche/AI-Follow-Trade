@@ -48,6 +48,8 @@ python3 deploy/configure-binance.py mainnet --follower second --portfolio-id 123
 
 账户验证通过后，用 `/live @second` 开启新开仓，`/paper @second` 暂停新开仓并继续处理已有仓位。用 `/status @second`、`/pnl @second`、`/history @second` 和 `/orders @second` 查看该账户。删除带单员配置前，先暂停新开仓并确认仓位和委托已经结清。
 
+Demo 空仓且待核对委托结清后，可将 `demo_follower` 设为带单员名称，例如 `"demo_follower": "second"`。重新启动后用 `/demo @second` 开启该带单员的 Demo 跟单。
+
 ## 可选配置
 
 - **AI 策略** · 设置 `ai.enabled`、`ai.base_url`、`ai.model`、`ai.trader_profile`，并通过 `FOLLOWTRADE_AI_KEY` 提供模型密钥。只在币安账户使用 AI 时，将 `ai.local_paper_enabled` 设为 `false`。

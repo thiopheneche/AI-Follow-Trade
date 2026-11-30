@@ -38,7 +38,8 @@ COMMAND_HELP = (
     "/paper  本地模拟\n"
     "/demo  币安 Demo（虚拟资金）\n"
     "/live  币安正式账户（真实资金）\n"
-    "/live @名称  开启该带单员的实盘 · /paper @名称 暂停该账户新开仓\n\n"
+    "/live @名称  开启该带单员的实盘 · /demo @名称 开启该带单员的 Demo\n"
+    "/paper @名称  暂停该带单员新开仓\n\n"
     "已提交委托和已有持仓继续在原账户处理。"
 )
 
@@ -354,19 +355,21 @@ class Telegram:
             lines = [f"主带单员 · {self.resolve_trader_label(store, store.active_trader())}"]
             for name, (source, profile) in followers.items():
                 trader = self.resolve_trader_label(source, profile.portfolio)
-                route = "实盘" if source.get("execution.mode") == "mainnet" else "仅监控"
+                route = {"mainnet": "实盘", "demo": "币安 Demo"}.get(source.get("execution.mode"), "仅监控")
                 lines.append(f"@{name} · {trader} · {route} · /status @{name}")
             return "\n".join(lines)
         if command in FOLLOWER_COMMANDS and len(parts) >= 2 and parts[1].startswith("@"):
             name = parts[1][1:].lower()
             if name not in followers:
                 return f"未找到 @{name}。可用 /followers 查看名单。"
-            if command == "/demo":
-                return "额外带单员支持独立实盘子账户。可用 /followers 查看状态。"
             source, profile = followers[name]
             scoped_text = " ".join([parts[0], *parts[2:]])
             reply = self.handle_message(source, (), profile.execution, scoped_text, sent_at, follower=name)
             return f"@{name} · {source.trader_label(profile.portfolio)}\n{reply}"
+        if command == "/demo" and not any(account.mode == "demo" for account in execution):
+            for name, (_, profile) in followers.items():
+                if any(account.mode == "demo" for account in profile.execution):
+                    return f"币安 Demo 已分配给 @{name}，请用 /demo @{name}。"
         reply = self.handle_message(store, accounts, execution, text, sent_at,
                                     reserved_traders={profile.portfolio: name for name, (_, profile) in followers.items()})
         return reply + "\n其他带单员用 /followers 查看。" if command == "/status" and followers else reply
@@ -423,9 +426,13 @@ class Telegram:
         if command in MODE_COMMANDS:
             return choose_mode(store, execution, MODE_COMMANDS[command], paper_enabled=follower is None)
         if command == "/mode":
-            actions = (f"/paper @{follower} 暂停新开仓 · /live @{follower} 币安实盘" if follower else
-                       "/paper 本地模拟 · /demo 币安 Demo · /live 币安正式账户")
-            return mode_status(store, execution, paper_enabled=follower is None) + "\n" + actions
+            if follower:
+                actions = [f"/paper @{follower} 暂停新开仓"]
+                actions.extend(f"{cmd} @{follower} {MODE_LABELS[mode]}" for cmd, mode in MODE_COMMANDS.items()
+                               if any(account.mode == mode for account in execution))
+            else:
+                actions = ["/paper 本地模拟", "/demo 币安 Demo", "/live 币安正式账户"]
+            return mode_status(store, execution, paper_enabled=follower is None) + "\n" + " · ".join(actions)
         if command == "/orders":
             return recent_exchange_results(store)
         if command == "/pnl":

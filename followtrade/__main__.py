@@ -260,6 +260,7 @@ def validate_followers(config):
         return
     profiles = (("primary", config), *config.followers)
     followers = {profile.portfolio for _, profile in config.followers}
+    delegated_demo = any(account.mode == "demo" for _, profile in config.followers for account in profile.execution)
     mainnet = {}
     for name, profile in profiles:
         with closing(Store(profile.database, profile.portfolio, profile.starting, ()).db) as db:
@@ -276,10 +277,15 @@ def validate_followers(config):
             account = next((account for account in profile.execution if account.mode == "mainnet"), None)
             if account is not None:
                 mainnet[name] = account
-            elif name != "primary" and (settings.get("execution.mode") == "mainnet" or db.execute(
-                    "SELECT 1 FROM exchange_positions UNION ALL "
-                    "SELECT 1 FROM exchange_orders WHERE status='CHECKING' LIMIT 1").fetchone()):
-                raise ValueError(f"{name} 仍在使用实盘账户，请先处理仓位和委托")
+            guarded = ("demo", "mainnet") if name != "primary" else (("demo",) if delegated_demo else ())
+            for mode in guarded:
+                if any(account.mode == mode for account in profile.execution):
+                    continue
+                if settings.get("execution.mode") == mode or db.execute(
+                    "SELECT 1 FROM exchange_positions WHERE mode=? UNION ALL "
+                    "SELECT 1 FROM exchange_orders WHERE mode=? AND status='CHECKING' LIMIT 1", (mode, mode)
+                ).fetchone():
+                    raise ValueError(f"{name} 仍在使用 {mode} 账户，请先处理仓位和委托")
     if len(mainnet) > 1:
         seen = {}
         for name, account in mainnet.items():

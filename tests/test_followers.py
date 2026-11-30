@@ -70,7 +70,7 @@ class FollowerTest(TestCase):
         self.assertIsNone(child.get("execution.mode"))
         self.assertIn("币安正式账户", bot.dispatch(*args, "/live @second", now_ms() // 1000))
         self.assertIn("已在 @second", bot.dispatch(*args, "/trader 456", now_ms() // 1000))
-        self.assertIn("独立实盘子账户", bot.dispatch(*args, "/demo @second", now_ms() // 1000))
+        self.assertIn("需要先在 VPS", bot.dispatch(*args, "/demo @second", now_ms() // 1000))
         self.assertIn("用法", bot.dispatch(*args, "/paper second", now_ms() // 1000))
         self.assertEqual(root.get("execution.mode"), "mainnet")
 
@@ -104,6 +104,31 @@ class FollowerTest(TestCase):
         self.assertEqual(worker.client.signed.call_args.kwargs["reduceOnly"], "true")
         self.assertFalse(worker.owned(child))
         self.assertEqual(engines[0][0].owned(root)["NVDAUSDT"]["leg"], "LONG")
+
+    def test_delegated_demo_changes_only_its_follower_execution(self):
+        self.raw["execution"]["demo"] = {"budget_usdt": None}
+        self.raw["demo_follower"] = "second"
+        self.env.update({"FOLLOWTRADE_BINANCE_DEMO_KEY": "demo-key", "FOLLOWTRADE_BINANCE_DEMO_SECRET": "demo-secret"})
+        cfg = self.config()
+        second = dict(cfg.followers)["second"]
+        self.assertEqual([account.mode for account in cfg.execution], ["mainnet"])
+        self.assertEqual([account.mode for account in second.execution], ["mainnet", "demo"])
+        self.assertEqual(second.execution[-1].key, "demo-key")
+        root, child = self.store(cfg), self.store(second)
+        with root.transaction():
+            root.put("execution.mode", "demo")
+        with self.assertRaisesRegex(ValueError, "primary 仍在使用 demo"):
+            validate_followers(cfg)
+        with root.transaction():
+            root.put("execution.mode", "mainnet")
+        with patch.object(Futures, "account_uid", side_effect=(1, 2)):
+            validate_followers(cfg)
+        bot = Telegram(TelegramConfig("123:fake", 1, True))
+        profiles = {"second": (child, second)}
+        reply = bot.dispatch(root, cfg.paper_accounts, cfg.execution, profiles, "/demo @second", now_ms() // 1000)
+        self.assertIn("币安 Demo", reply)
+        self.assertEqual(child.get("execution.mode"), "demo")
+        self.assertEqual(root.get("execution.mode"), "mainnet")
 
     def test_two_profiles_poll_in_parallel(self):
         self.raw["execution"] = {}

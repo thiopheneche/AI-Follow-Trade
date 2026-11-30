@@ -70,7 +70,7 @@ def choose_mode(store, accounts, mode, *, paper_enabled=True):
                              "AND result IS NULL AND signal IN (SELECT identity FROM signals WHERE action='increase') "
                              "AND NOT EXISTS (SELECT 1 FROM exchange_orders o WHERE o.mode=jobs.account AND o.signal=jobs.signal)")
     if mode == "paper" and not paper_enabled:
-        return "已暂停这个带单员的实盘新开仓。已有委托和仓位继续处理。"
+        return "已暂停这个带单员的新开仓。已有委托和仓位继续处理。"
     return f"新开仓切换至{MODE_LABELS[mode]}。已提交委托和持仓留在原账户处理。"
 
 

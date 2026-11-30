@@ -258,4 +258,15 @@ def load_config(path):
         order_limit=decimal_setting(raw, "order_notional_fraction", "0.15", "0.0001", "20"),
         exit_policy=exit_policy,
     )
-    return replace(config, followers=load_followers(config, raw.get("followers", {}), path.parent))
+    followers = load_followers(config, raw.get("followers", {}), path.parent)
+    demo_follower = raw.get("demo_follower")
+    if demo_follower is None:
+        return replace(config, followers=followers)
+    if not isinstance(demo_follower, str) or not any(name == demo_follower for name, _ in followers):
+        raise ConfigError("demo_follower must name a configured follower")
+    demo = next((account for account in execution if account.mode == "demo"), None)
+    if demo is None:
+        raise ConfigError("demo_follower requires execution.demo")
+    followers = tuple((name, replace(profile, execution=(*profile.execution, demo)) if name == demo_follower else profile)
+                      for name, profile in followers)
+    return replace(config, execution=tuple(account for account in execution if account.mode != "demo"), followers=followers)

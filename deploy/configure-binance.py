@@ -83,6 +83,7 @@ def configure(mode, follower=None, target=None):
     settings_path, env_path = root / "config.json", root / "secrets.env"
     original_settings = settings_path.read_text(encoding="utf-8-sig")
     settings = json.loads(original_settings)
+    demo_follower = settings.get("demo_follower") if mode == "demo" else None
     if follower:
         profiles = settings.setdefault("followers", {})
         profile = profiles.setdefault(follower, {})
@@ -106,14 +107,19 @@ def configure(mode, follower=None, target=None):
         database = Path(profile.get("database", f"state/followers/{follower}.sqlite3"))
     else:
         profile = settings
-        database = Path(settings.get("database", "state/paper.sqlite3"))
+        if demo_follower:
+            owner = settings["followers"][demo_follower]
+            database = Path(owner.get("database", f"state/followers/{demo_follower}.sqlite3"))
+        else:
+            database = Path(settings.get("database", "state/paper.sqlite3"))
     if not database.is_absolute():
         database = root / database
     if database.exists():
         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
             route = db.execute("SELECT value FROM settings WHERE key='execution.mode'").fetchone()
             if route and route[0] == mode:
-                command = f"/paper @{follower}" if follower else "/paper"
+                owner = follower or demo_follower
+                command = f"/paper @{owner}" if owner else "/paper"
                 raise SystemExit(f"请先在 Telegram 发送 {command}，再更新此账户密钥。")
             for table, extra in (("exchange_positions", ""), ("exchange_orders", " AND status='CHECKING'")):
                 if (db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
@@ -158,6 +164,8 @@ def configure(mode, follower=None, target=None):
         restored = subprocess.run([*SERVICE, "restart", UNIT], check=False)
         raise SystemExit("已恢复原配置。" if restored.returncode == 0 else "已恢复原配置，请检查服务状态。") from None
     command = f"/live @{follower}" if follower else ("/demo" if mode == "demo" else "/live")
+    if demo_follower:
+        command += f" @{demo_follower}"
     print(f"{mode} 已绑定。去 Telegram 发送 {command} 选择此账户。")
 
 
