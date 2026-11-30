@@ -163,7 +163,8 @@ class PriorTest(unittest.TestCase):
         signal = Signal("test", NOW - 1, "BTCUSDT", "LONG", "increase", D(10), D(100), portfolio=PID)
         context = PaperEngine(self.store, self.cfg).ai_context(signal, Quote(D(100), D(100), NOW), NOW)
         self.assertTrue(context["lead_trader_sizing_prior"]["available"])
-        account = Mock(mode="demo", key="key", secret="secret", entry_deviation=None, strategy="ai")
+        account = Mock(mode="demo", key="key", secret="secret", entry_deviation=None, strategy="ai",
+                       max_initial_leverage=None)
         worker = ExchangeAccount(self.cfg, account)
         worker.client = Mock()
         worker.client.quote.return_value = D(100), D(100)

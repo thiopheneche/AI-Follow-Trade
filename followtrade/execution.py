@@ -315,14 +315,21 @@ class ExchangeAccount:
         exchange_floor = as_decimal(rules["MIN_NOTIONAL"]["notional"])
         floor = max(cfg.minimum, exchange_floor)
         available = as_decimal(asset["availableBalance"])
-        exchange_rules = None
+        maximum = cfg.max_leverage
+        account_maximum = self.account.max_initial_leverage if not current else None
         if self.account.strategy == "ai":
             sizing = cfg.sizing_context("ai")
-            if not limited:
+            if not limited or account_maximum is not None:
                 exchange_rules = self.client.leverage_brackets(signal.symbol)
-                sizing.update(max_leverage=max(row["initialLeverage"] for row in exchange_rules["brackets"]),
-                              max_leverage_source="Binance account/symbol leverage brackets",
+                bracket_maximum = max(row["initialLeverage"] for row in exchange_rules["brackets"])
+                maximum = min(maximum, bracket_maximum) if limited else bracket_maximum
+                sizing.update(max_leverage_source="Binance account/symbol leverage brackets",
                               exchange_notional_leverage_brackets=exchange_rules)
+            if account_maximum is not None:
+                maximum = min(maximum, account_maximum)
+                sizing.update(account_max_initial_leverage=account_maximum,
+                              max_leverage_source="account cap and any stricter symbol or strategy limit")
+            sizing["max_leverage"] = maximum
             context = {**cfg.ai_trader_context(signal.portfolio),
                        **prior_context(store, signal.portfolio or store.active_trader(), now_ms(), symbol=signal.symbol),
                        **sizing,
@@ -342,6 +349,8 @@ class ExchangeAccount:
                 return f"AI skip: {reason}"
         else:
             fraction, leverage = cfg.fixed_margin * cfg.fixed_leverage, cfg.fixed_leverage
+            if account_maximum is not None:
+                maximum = min(maximum, account_maximum)
         if limited:
             fraction = min(fraction, cfg.order_limit)
         exchange_cap = None
@@ -353,9 +362,10 @@ class ExchangeAccount:
                 exchange_cap = as_decimal(info.get("maxNotionalValue"))
                 if exchange_cap <= 0:
                     raise ServiceError("Binance contract notional limit unavailable")
-        leverage = min(leverage, cfg.max_leverage) if limited and not current else leverage
-        maximum = cfg.max_leverage if limited else max(row["initialLeverage"] for row in exchange_rules["brackets"])
+        leverage = min(leverage, maximum) if limited and not current else leverage
         if not 1 <= leverage <= maximum:
+            if account_maximum is not None:
+                return f"新仓杠杆 {leverage} 倍超出允许范围 1–{maximum} 倍"
             return "existing contract leverage exceeds cap" if limited else "杠杆超出币安合约允许范围"
         lot = rules["LOT_SIZE"]
         risk_price = max(limit, ask)

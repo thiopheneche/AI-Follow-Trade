@@ -39,6 +39,7 @@ class ExecutionAccount:
     budget: Optional[Decimal]
     strategy: str
     entry_deviation: Optional[Decimal] = None
+    max_initial_leverage: Optional[int] = None
 
 
 class Futures:

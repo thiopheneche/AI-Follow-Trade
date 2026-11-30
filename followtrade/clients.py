@@ -235,7 +235,10 @@ AI_SYSTEM_PROMPT = (
     'is retained. A non-null sizing limit is mandatory; null disables that strategy ceiling. '
     'When position_limits_enabled is false, judge incremental size and leverage from the historical prior, '
     'current exposure and account funds without applying old percentage caps. Available margin and '
-    'exchange leverage/notional brackets remain binding. Leave room for likely subsequent additions. '
+    'exchange leverage/notional brackets remain binding. For a new position, account_max_initial_leverage '
+    'is a hard account limit whenever provided, even if position_limits_enabled is false or the '
+    'contract bracket permits higher leverage. Choose an integer from 1 through the effective max_leverage. '
+    'Leave room for likely subsequent additions. '
     'With exit_policy=leader_only, reductions and full exits follow observed leader signals; '
     'there is no autonomous price or daily-loss stop. Your decision only sizes the incremental entry. '
     'Skip if the allowable addition is below the minimum order notional. '
@@ -312,8 +315,13 @@ class Model:
             if fraction is None or fraction <= 0 or type(leverage) is not int or leverage < 1:
                 raise ValueError
             maximum = context.get("max_leverage")
-            if maximum is not None and (type(maximum) is not int or maximum < 1 or leverage > maximum):
-                raise ValueError
+            if maximum is not None:
+                if type(maximum) is not int or maximum < 1:
+                    raise ValueError
+                if leverage > maximum:
+                    logging.warning("AI leverage exceeds limit model=%s symbol=%s leverage=%d max_leverage=%d",
+                                    config.model, context.get("symbol", "unknown"), leverage, maximum)
+                    raise ServiceError(f"AI 建议杠杆 {leverage} 倍，超过允许上限 {maximum} 倍")
             if context.get("order_notional_fraction_limit") is not None:
                 order_limit = decimal(context["order_notional_fraction_limit"])
                 if order_limit is None or order_limit <= 0:

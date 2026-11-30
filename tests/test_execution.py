@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from followtrade.binance import BASE_URLS, ExecutionAccount, Futures
-from followtrade.clients import BinanceAPIError, PartialPosition, Quote, ServiceError, Signal
+from followtrade.clients import BinanceAPIError, Model, PartialPosition, Quote, ServiceError, Signal
 from followtrade.config import AIConfig, TelegramConfig, load_config
 from followtrade.execution import ExchangeAccount, WAITING_FOR_MODEL, choose_mode
 from followtrade.store import Store, now_ms, utc_day
@@ -299,6 +299,40 @@ class ExecutionTest(TestCase):
         self.assertEqual(context["max_leverage"], 150)
         self.assertEqual(context["available_balance_usdt"], D(1000))
         self.assertEqual(self.orders, [])
+
+    def test_mainnet_ai_applies_account_leverage_cap_to_prompt_and_order(self):
+        self.managed_ai()
+        account = replace(self.cfg.execution[1], strategy="ai", max_initial_leverage=5)
+        trader = ExchangeAccount(self.trader.config, account)
+        trader.client = self.client
+        model = Model(trader.config.ai)
+        trader._model_decision = lambda signal, context: model.decide(context)
+        choose_mode(self.store, self.cfg.execution, "mainnet")
+
+        for leverage, bracket, allowed in ((6, 50, 5), (4, 3, 3), (5, 50, 5)):
+            with self.subTest(leverage=leverage, bracket=bracket):
+                self.client.leverage_brackets.return_value["brackets"][0]["initialLeverage"] = bracket
+                signal = self.observe(f"account-cap-{leverage}")
+                payload = {"action": "follow", "order_notional_fraction": ".5", "leverage": leverage, "reason": "AI"}
+                response = {"choices": [{"message": {"content": json.dumps(payload)}}]}
+                with patch("followtrade.clients.request_json", return_value=response) as request:
+                    trader.tick(self.store)
+                prompt = request.call_args.kwargs["body"]["messages"]
+                context = json.loads(prompt[1]["content"])
+                self.assertIn("account_max_initial_leverage", prompt[0]["content"])
+                self.assertFalse(context["position_limits_enabled"])
+                self.assertIsNone(context["order_notional_fraction_limit"])
+                self.assertEqual(context["account_max_initial_leverage"], 5)
+                self.assertEqual(context["max_leverage"], allowed)
+                if leverage > allowed:
+                    self.client.signed.assert_not_called()
+                    result = self.store.db.execute("SELECT result FROM jobs WHERE account='mainnet' AND signal=?",
+                                                   (signal.identity,)).fetchone()[0]
+                    self.assertEqual(result, f"AI 建议杠杆 {leverage} 倍，超过允许上限 {allowed} 倍")
+                else:
+                    self.assertEqual(len(self.orders), 1)
+                    self.client.signed.assert_any_call("/fapi/v1/leverage", "POST", symbol=SYMBOL, leverage=5)
+                    self.assertGreater(D(self.orders[0]["quantity"]) * D(self.orders[0]["price"]), D(490))
 
     def test_ai_managed_existing_exchange_headroom_and_daily_stop_still_bind(self):
         self.managed_ai()

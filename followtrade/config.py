@@ -179,7 +179,9 @@ def load_config(path):
         budget = (decimal_setting(route, "budget_usdt", "0", "1", "10000000")
                   if mode == "demo" and route.get("budget_usdt", "missing") is not None else None)
         entry_deviation = decimal_setting(route, "max_entry_deviation_fraction", deviation, "0", "0.25")
-        execution.append(ExecutionAccount(mode, key, secret, budget, strategy, entry_deviation))
+        max_initial_leverage = (integer_setting(route, "max_initial_leverage", None, 1, 150)
+                                if "max_initial_leverage" in route else None)
+        execution.append(ExecutionAccount(mode, key, secret, budget, strategy, entry_deviation, max_initial_leverage))
     return Config(
         portfolio, database, decimal_setting(raw, "starting_usdt", "1000", "1", "10000000"),
         integer_setting(raw, "poll_seconds", 30, 5, 300),

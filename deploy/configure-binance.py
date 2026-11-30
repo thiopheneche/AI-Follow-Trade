@@ -95,8 +95,9 @@ def configure(mode):
         raise SystemExit("请填写已启用的 ai 或 fixed 策略。")
     route_config = {"strategy": strategy}
     existing = settings.get("execution", {}).get(mode, {})
-    if "max_entry_deviation_fraction" in existing:
-        route_config["max_entry_deviation_fraction"] = existing["max_entry_deviation_fraction"]
+    for name in ("max_entry_deviation_fraction", "max_initial_leverage"):
+        if name in existing:
+            route_config[name] = existing[name]
     if mode == "demo":
         try:
             value = input("Demo 策略预算（USDT，留空使用全账户权益）: ").strip()
