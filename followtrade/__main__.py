@@ -1,6 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal
+from contextlib import closing
 import logging
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import time
 
 from probe import AccessStopped, ProbeError
 
-from .ai_decision import format_ai_decision
+from .binance import Futures
 from .clients import BinanceFeed, BinanceMarket, Model, ServiceError, check_binance_account
 from .config import load_config
 from .execution import ExchangeAccount
@@ -57,7 +57,6 @@ class Runner:
         self.model = Model(config.ai) if "ai" in self.accounts else None
         self.quote_data = {}
         self.order_task = self.close_task = self.quote_task = self.ai_task = None
-        self.ai_equity = Decimal(0)
         self.next_poll = self.next_quote = self.next_close = self.next_head = 0
         self.poll_failures = 0
         self.access_stopped = False
@@ -173,23 +172,16 @@ class Runner:
     def _ready_ai(self):
         if not self.ai_task or not self.ai_task[1].done():
             return
-        signal, task, deadline = self.ai_task
+        signal, task, _deadline = self.ai_task
         self.ai_task = None
-        message = None
         now = now_ms()
-        elapsed = max(0, self.config.ai.timeout + (now - deadline) / 1000)
-        trader = self.store.trader_label(signal.portfolio)
         try:
             decision = task.result()
         except ServiceError as error:
-            if self.config.telegram:
-                message = format_ai_decision("ai", signal, 0, None, str(error), elapsed, trader=trader)
-            self.engine.process("ai", signal, self.quote_data, None, now, dead_reason=str(error), ai_message=message)
+            self.engine.process("ai", signal, self.quote_data, None, now, dead_reason=str(error))
         else:
             reason = "feed unavailable" if self.store.get("orders.gap") or self.access_stopped or self.poll_failures else None
-            if self.config.telegram:
-                message = format_ai_decision("ai", signal, self.ai_equity, decision, elapsed=elapsed, trader=trader)
-            self.engine.process("ai", signal, self.quote_data, decision, now, dead_reason=reason, ai_message=message)
+            self.engine.process("ai", signal, self.quote_data, decision, now, dead_reason=reason)
 
     def _jobs(self, now):
         opening_disabled = self.store.get("orders.gap") or self.access_stopped or self.poll_failures
@@ -209,18 +201,13 @@ class Runner:
                     self.engine.process(account, signal, self.quote_data, decision, now)
                 elif self.ai_task is None:
                     context = self.engine.ai_context(signal, self.quote_data[signal.symbol], now)
-                    self.ai_equity = context["account_equity_usdt"]
                     self.ai_task = signal, self.model_pool.submit(self.model.decide, context), now + self.config.ai.timeout * 1000
 
     def _expire_ai(self, now):
         if self.ai_task and now >= self.ai_task[2]:
             signal, _task, _deadline = self.ai_task
             # Keep a single in-flight request until its transport finishes.
-            reason = "model deadline exceeded"
-            message = (format_ai_decision("ai", signal, 0, None, "模型响应超时", self.config.ai.timeout,
-                                          trader=self.store.trader_label(signal.portfolio))
-                       if self.config.telegram else None)
-            self.engine.process("ai", signal, self.quote_data, None, now, dead_reason=reason, ai_message=message)
+            self.engine.process("ai", signal, self.quote_data, None, now, dead_reason="model deadline exceeded")
 
     def _switch_trader(self):
         if self.access_stopped or self.order_task is not None or self.close_task is not None:
@@ -244,7 +231,7 @@ class Runner:
         self._ready_ai()
         self._jobs(now)
         self._switch_trader()
-        if self.quote_task is None and monotonic >= self.next_quote:
+        if self.accounts and self.quote_task is None and monotonic >= self.next_quote:
             self.quote_task = self.pool.submit(self.market.quotes)
         if not self.access_stopped and self.order_task is None and self.close_task is None:
             if monotonic >= self.next_poll:
@@ -266,6 +253,71 @@ class OrderTask:
 
     def done(self):
         return self.future.done()
+
+
+def validate_followers(config):
+    if not config.followers:
+        return
+    profiles = (("primary", config), *config.followers)
+    followers = {profile.portfolio for _, profile in config.followers}
+    mainnet = {}
+    for name, profile in profiles:
+        with closing(Store(profile.database, profile.portfolio, profile.starting, ()).db) as db:
+            settings = dict(db.execute(
+                "SELECT key,value FROM settings WHERE key IN ('trader.active','trader.pending','execution.mode')"
+            ))
+            active = settings.get("trader.active", profile.portfolio)
+            pending = settings.get("trader.pending")
+            if name == "primary":
+                if active in followers or pending in followers:
+                    raise ValueError("主带单员与新增带单员重复")
+            elif active != profile.portfolio or pending:
+                raise ValueError(f"{name} 的数据库已有不同的带单员")
+            account = next((account for account in profile.execution if account.mode == "mainnet"), None)
+            if account is not None:
+                mainnet[name] = account
+            elif name != "primary" and (settings.get("execution.mode") == "mainnet" or db.execute(
+                    "SELECT 1 FROM exchange_positions UNION ALL "
+                    "SELECT 1 FROM exchange_orders WHERE status='CHECKING' LIMIT 1").fetchone()):
+                raise ValueError(f"{name} 仍在使用实盘账户，请先处理仓位和委托")
+    if len(mainnet) > 1:
+        seen = {}
+        for name, account in mainnet.items():
+            try:
+                uid = Futures("mainnet", account.key, account.secret).account_uid()
+            except ServiceError as error:
+                raise ValueError(f"{name} 的币安账户 UID 校验失败 · {error}") from None
+            if uid in seen:
+                raise ValueError(f"{name} 与 {seen[uid]} 绑定了同一个币安子账户")
+            seen[uid] = name
+
+
+def run_profile(config, stop):
+    accounts = config.paper_accounts
+    store = Store(config.database, config.portfolio, config.starting, accounts)
+    with closing(store.db):
+        model_workers = int("ai" in accounts) + sum(account.strategy == "ai" for account in config.execution)
+        model_pool = ThreadPoolExecutor(max_workers=model_workers) if model_workers else None
+        workers = tuple(ExchangeAccount(config, account, model_pool) for account in config.execution)
+        execution = [threading.Thread(target=worker.serve, args=(stop,), daemon=True) for worker in workers]
+        for thread in execution:
+            thread.start()
+        if accounts:
+            logging.info("Paper accounts %s for portfolio %s", ", ".join(accounts), store.active_trader())
+        logging.info("Order poll interval: %d seconds for portfolio %s", config.poll_seconds, store.active_trader())
+        try:
+            with ThreadPoolExecutor(max_workers=3 if accounts else 1) as pool:
+                runner = Runner(config, store, pool, model_pool, exchange_workers=workers)
+                while not stop.is_set():
+                    runner.tick(stop)
+        finally:
+            stop.set()
+            for worker in workers:
+                worker.wake.set()
+            for thread in execution:
+                thread.join(timeout=6)
+            if model_pool:
+                model_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def main():
@@ -307,13 +359,14 @@ def main():
         return 0
     if args.once:
         failures = 0
-        try:
-            end = now_ms()
-            orders, _, _, _ = collect(BinanceFeed(cfg.portfolio), end, end)
-            print(f"order feed: OK ({len(orders)} recent signals)")
-        except ProbeError as error:
-            print(f"order feed: {error}")
-            failures += 1
+        for name, profile in (("primary", cfg), *cfg.followers):
+            try:
+                end = now_ms()
+                orders, _, _, _ = collect(BinanceFeed(profile.portfolio), end, end)
+                print(f"{name} order feed: OK ({len(orders)} recent signals)")
+            except ProbeError as error:
+                print(f"{name} order feed: {error}")
+                failures += 1
         try:
             print(f"futures quotes: OK ({len(BinanceMarket().quotes())} symbols)")
         except ServiceError as error:
@@ -322,44 +375,45 @@ def main():
         return int(failures > 0)
     stop = threading.Event()
     process_signal.signal(process_signal.SIGTERM, lambda *_: stop.set())
-    accounts = cfg.paper_accounts
-    store = Store(cfg.database, cfg.portfolio, cfg.starting, accounts)
-    with store.transaction():
-        if store.get("service.first_start") is None:
-            store.put("service.first_start", now_ms())
+    try:
+        validate_followers(cfg)
+        for profile in (cfg, *(profile for _, profile in cfg.followers)):
+            store = Store(profile.database, profile.portfolio, profile.starting, profile.paper_accounts)
+            with closing(store.db), store.transaction():
+                if store.get("service.first_start") is None:
+                    store.put("service.first_start", now_ms())
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    failures = []
+
+    def run_follower(name, profile):
+        try:
+            run_profile(profile, stop)
+        except Exception:
+            failures.append(name)
+            logging.exception("Follower %s stopped unexpectedly", name)
+            stop.set()
+
     telegram = None
     if cfg.telegram:
         telegram = threading.Thread(target=Telegram(cfg.telegram, risk_config=cfg).serve,
-                                    args=(cfg, accounts, stop), daemon=True)
+                                    args=(cfg, cfg.paper_accounts, stop), daemon=True)
         telegram.start()
-    model_workers = int("ai" in accounts) + sum(account.strategy == "ai" for account in cfg.execution)
-    model_pool = ThreadPoolExecutor(max_workers=model_workers) if model_workers else None
-    exchange_workers = tuple(ExchangeAccount(cfg, account, model_pool) for account in cfg.execution)
-    execution = [threading.Thread(target=worker.serve, args=(stop,), daemon=True) for worker in exchange_workers]
-    for worker in execution:
-        worker.start()
-    logging.info("Paper accounts %s for portfolio %s", ", ".join(accounts), store.active_trader())
-    logging.info("Order poll interval: %d seconds", cfg.poll_seconds)
+    followers = [threading.Thread(target=run_follower, args=(name, profile), daemon=True)
+                 for name, profile in cfg.followers]
+    for thread in followers:
+        thread.start()
     try:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            runner = Runner(cfg, store, pool, model_pool, exchange_workers=exchange_workers)
-            try:
-                while not stop.is_set():
-                    runner.tick(stop)
-            except KeyboardInterrupt:
-                stop.set()
+        run_profile(cfg, stop)
+    except KeyboardInterrupt:
+        pass
     finally:
         stop.set()
-        for worker in exchange_workers:
-            worker.wake.set()
         if telegram:
             telegram.join(timeout=14)
-        for worker in execution:
-            worker.join(timeout=6)
-        if model_pool:
-            model_pool.shutdown(wait=False, cancel_futures=True)
-        store.db.close()
-    return 0
+        for thread in followers:
+            thread.join(timeout=20)
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

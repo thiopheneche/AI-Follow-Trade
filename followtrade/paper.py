@@ -151,7 +151,7 @@ class PaperEngine:
                 )
         return len(positions)
 
-    def process(self, account, signal, quotes, decision, now, *, dead_reason=None, ai_message=None):
+    def process(self, account, signal, quotes, decision, now, *, dead_reason=None):
         db, cfg = self.store.db, self.config
         key = (account, signal.symbol, signal.leg)
         with self.store.transaction():
@@ -167,8 +167,6 @@ class PaperEngine:
             if signal.action == "increase" and signal.time <= int(self.store.get(f"paper.entry_after.{account}", 0)):
                 self.store.done(account, signal, "signal before manual paper close")
                 return
-            if ai_message is not None:
-                self.store.queue_ai_decision(account, signal, ai_message)
             position = db.execute("SELECT * FROM positions WHERE account=? AND symbol=? AND leg=?", key).fetchone()
             quote = current_quote(quotes, signal.symbol, now)
             if quote:

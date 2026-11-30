@@ -20,9 +20,10 @@ TRADFI_AGREEMENT_REQUIRED = -4411
 WAITING_FOR_MODEL = object()
 
 
-def mode_status(store, accounts):
+def mode_status(store, accounts, *, paper_enabled=True):
     selected = store.get("execution.mode", "paper")
-    lines = [f"新开仓去向：{MODE_LABELS.get(selected, selected)}"]
+    mode = "仅监控" if selected == "paper" and not paper_enabled else MODE_LABELS.get(selected, selected)
+    lines = [f"新开仓去向：{mode}"]
     for account in accounts:
         count = store.db.execute("SELECT COUNT(*) FROM exchange_positions WHERE mode=?", (account.mode,)).fetchone()[0]
         state = store.get(f"execution.health.{account.mode}", "等待检查")
@@ -30,11 +31,6 @@ def mode_status(store, accounts):
         deviation = f" · 入场价差上限 {account.entry_deviation:.2%}" if account.entry_deviation is not None else ""
         lines.append(f"{MODE_LABELS[account.mode]} · {account.strategy} · {funds}{deviation} · Bot 记录 {count} 个仓位 · {state}")
     return "\n".join(lines)
-
-
-def exchange_positions(store):
-    rows = store.db.execute("SELECT * FROM exchange_positions ORDER BY mode,symbol").fetchall()
-    return [f"[{MODE_LABELS[row['mode']]}] {row['symbol']} {row['leg']} · 数量 {row['quantity']}" for row in rows]
 
 
 def format_exchange_order(row):
@@ -63,7 +59,7 @@ def format_entry_skip(reason):
     return reason
 
 
-def choose_mode(store, accounts, mode):
+def choose_mode(store, accounts, mode, *, paper_enabled=True):
     if mode != "paper" and not any(account.mode == mode for account in accounts):
         return f"{MODE_LABELS[mode]}需要先在 VPS 录入密钥并验证交易权限。"
     with store.transaction():
@@ -73,6 +69,8 @@ def choose_mode(store, accounts, mode):
             store.db.execute("UPDATE jobs SET result='execution route changed' WHERE account IN ('demo','mainnet') "
                              "AND result IS NULL AND signal IN (SELECT identity FROM signals WHERE action='increase') "
                              "AND NOT EXISTS (SELECT 1 FROM exchange_orders o WHERE o.mode=jobs.account AND o.signal=jobs.signal)")
+    if mode == "paper" and not paper_enabled:
+        return "已暂停这个带单员的实盘新开仓。已有委托和仓位继续处理。"
     return f"新开仓切换至{MODE_LABELS[mode]}。已提交委托和持仓留在原账户处理。"
 
 

@@ -13,8 +13,9 @@ BASE_URLS = {"demo": "https://demo-fapi.binance.com", "mainnet": "https://fapi.b
 MODE_LABELS = {"paper": "本地模拟", "demo": "币安 Demo", "mainnet": "币安正式账户"}
 
 
-def credentials_prefix(mode):
-    return f"FOLLOWTRADE_BINANCE_{mode.upper()}_"
+def credentials_prefix(mode, follower=None):
+    prefix = f"FOLLOWTRADE_BINANCE_{mode.upper()}_"
+    return prefix + (f"{follower.upper()}_" if follower is not None else "")
 
 
 def as_decimal(value):
@@ -50,13 +51,22 @@ class Futures:
         self.brackets = {}
 
     def signed(self, route, method="GET", **params):
+        return self._signed(self.base_url, route, method, **params)
+
+    def _signed(self, base_url, route, method, **params):
         query = urlencode({**params, "timestamp": time.time_ns() // 1_000_000, "recvWindow": 5000})
         signature = hmac.new(self.secret.encode(), query.encode(), hashlib.sha256).hexdigest()
-        result = request_json("Binance", f"{self.base_url}{route}?{query}&signature={signature}",
+        result = request_json("Binance", f"{base_url}{route}?{query}&signature={signature}",
                               headers={"X-MBX-APIKEY": self.key}, method=method, binance_errors=True, timeout=5)
         if isinstance(result, dict) and type(result.get("code")) is int and result["code"] < 0:
             raise ServiceError(f"Binance code {result['code']}")
         return result
+
+    def account_uid(self):
+        result = self._signed("https://api.binance.com", "/api/v3/account", "GET", omitZeroBalances="true")
+        if not isinstance(result, dict) or type(result.get("uid")) is not int or result["uid"] <= 0:
+            raise ServiceError("币安未返回有效的账户 UID")
+        return result["uid"]
 
     def public(self, route, **params):
         url = self.base_url + route

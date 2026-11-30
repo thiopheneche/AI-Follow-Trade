@@ -1,5 +1,5 @@
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 import json
 import os
@@ -14,6 +14,10 @@ from .binance import BASE_URLS, ExecutionAccount, credentials_prefix
 
 class ConfigError(ValueError):
     pass
+
+
+FOLLOWER_NAME = re.compile(r"[a-z][a-z0-9_]{0,23}")
+GENERAL_TRADER_PROFILE = "根据已观察到的带单成交、报价和本账户的交易限制判断仓位。带单员实际仓位和杠杆未知。"
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,8 @@ class Config:
     local_ai_enabled: bool = True
     order_limit: Decimal = Decimal("0.15")
     exit_policy: str = "protected"
+    paper_enabled: bool = True
+    followers: tuple = ()
 
     @property
     def protective_exits_enabled(self):
@@ -66,6 +72,8 @@ class Config:
 
     @property
     def paper_accounts(self):
+        if not self.paper_enabled:
+            return ()
         return ("fixed", "ai") if self.ai and self.local_ai_enabled else ("fixed",)
 
     def ai_trader_context(self, portfolio):
@@ -116,6 +124,76 @@ def enabled(raw, key, default=False):
     return value
 
 
+def load_execution(routes, ai, deviation, *, follower=None):
+    allowed = {"mainnet"} if follower else BASE_URLS.keys()
+    if not isinstance(routes, dict) or routes.keys() - allowed:
+        raise ConfigError("additional traders support mainnet only" if follower else
+                          "execution must contain only demo and mainnet settings")
+    execution = []
+    for mode, route in routes.items():
+        if not isinstance(route, dict):
+            raise ConfigError(f"invalid {mode} execution settings")
+        prefix = credentials_prefix(mode, follower)
+        key, secret = os.getenv(prefix + "KEY"), os.getenv(prefix + "SECRET")
+        if not key or not secret:
+            raise ConfigError(f"{prefix}KEY and {prefix}SECRET are required")
+        strategy = route.get("strategy", "ai" if ai else "fixed")
+        if strategy not in ("fixed", "ai") or (strategy == "ai" and ai is None):
+            raise ConfigError(f"invalid {mode} execution strategy")
+        budget = (decimal_setting(route, "budget_usdt", "0", "1", "10000000")
+                  if mode == "demo" and route.get("budget_usdt", "missing") is not None else None)
+        entry_deviation = decimal_setting(route, "max_entry_deviation_fraction", deviation, "0", "0.25")
+        max_initial_leverage = (integer_setting(route, "max_initial_leverage", None, 1, 150)
+                                if "max_initial_leverage" in route else None)
+        execution.append(ExecutionAccount(mode, key, secret, budget, strategy, entry_deviation, max_initial_leverage))
+    return tuple(execution)
+
+
+def load_followers(config, raw, directory):
+    if not isinstance(raw, dict):
+        raise ConfigError("followers must be an object keyed by follower name")
+    followers = []
+    portfolios = {config.portfolio}
+    databases = {config.database.resolve()}
+    mainnet = next((account for account in config.execution if account.mode == "mainnet"), None)
+    keys = {mainnet.key} if mainnet else set()
+    for name, settings in raw.items():
+        if name == "primary" or not FOLLOWER_NAME.fullmatch(name) or not isinstance(settings, dict):
+            raise ConfigError("invalid follower name or settings")
+        if settings.keys() - {"portfolio_id", "database", "trader_profile", "execution"}:
+            raise ConfigError(f"unsupported follower settings for {name}")
+        try:
+            portfolio = portfolio_id(settings.get("portfolio_id"))
+        except (argparse.ArgumentTypeError, TypeError):
+            raise ConfigError(f"invalid portfolio_id for follower {name}") from None
+        if portfolio in portfolios:
+            raise ConfigError(f"duplicate lead trader for follower {name}")
+        database = (directory / settings.get("database", f"state/followers/{name}.sqlite3")).resolve()
+        if database in databases:
+            raise ConfigError(f"duplicate database for follower {name}")
+        profile = settings.get("trader_profile", GENERAL_TRADER_PROFILE)
+        if not isinstance(profile, str) or not profile.strip():
+            raise ConfigError(f"invalid trader_profile for follower {name}")
+        ai = replace(config.ai, profile=profile) if config.ai else None
+        routes = settings.get("execution", {})
+        if mainnet and isinstance(routes, dict) and isinstance(routes.get("mainnet"), dict):
+            route = dict(routes["mainnet"])
+            if mainnet.max_initial_leverage is not None:
+                route.setdefault("max_initial_leverage", mainnet.max_initial_leverage)
+            routes = {**routes, "mainnet": route}
+        deviation = mainnet.entry_deviation if mainnet else config.deviation
+        execution = load_execution(routes, ai, deviation, follower=name)
+        for account in execution:
+            if account.key in keys:
+                raise ConfigError(f"follower {name} needs a different Binance account")
+            keys.add(account.key)
+        portfolios.add(portfolio)
+        databases.add(database)
+        followers.append((name, replace(config, portfolio=portfolio, database=database, ai=ai,
+                                         execution=execution, paper_enabled=False)))
+    return tuple(followers)
+
+
 def load_config(path):
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
@@ -162,27 +240,8 @@ def load_config(path):
         raise ConfigError("exit_policy must be protected or leader_only")
     slip = decimal_setting(raw, "extra_slippage_fraction", "0.0005", "0", "0.1")
     deviation = decimal_setting(raw, "max_entry_deviation_fraction", "0.005", "0", "0.25")
-    execution = []
-    routes = raw.get("execution", {})
-    if not isinstance(routes, dict) or routes.keys() - BASE_URLS.keys():
-        raise ConfigError("execution must contain only demo and mainnet settings")
-    for mode, route in routes.items():
-        if not isinstance(route, dict):
-            raise ConfigError(f"invalid {mode} execution settings")
-        prefix = credentials_prefix(mode)
-        key, secret = os.getenv(prefix + "KEY"), os.getenv(prefix + "SECRET")
-        if not key or not secret:
-            raise ConfigError(f"{mode} execution requires its dedicated key and secret")
-        strategy = route.get("strategy", "ai" if ai else "fixed")
-        if strategy not in ("fixed", "ai") or (strategy == "ai" and ai is None):
-            raise ConfigError(f"invalid {mode} execution strategy")
-        budget = (decimal_setting(route, "budget_usdt", "0", "1", "10000000")
-                  if mode == "demo" and route.get("budget_usdt", "missing") is not None else None)
-        entry_deviation = decimal_setting(route, "max_entry_deviation_fraction", deviation, "0", "0.25")
-        max_initial_leverage = (integer_setting(route, "max_initial_leverage", None, 1, 150)
-                                if "max_initial_leverage" in route else None)
-        execution.append(ExecutionAccount(mode, key, secret, budget, strategy, entry_deviation, max_initial_leverage))
-    return Config(
+    execution = load_execution(raw.get("execution", {}), ai, deviation)
+    config = Config(
         portfolio, database, decimal_setting(raw, "starting_usdt", "1000", "1", "10000000"),
         integer_setting(raw, "poll_seconds", 30, 5, 300),
         integer_setting(raw, "max_signal_age_seconds", 300, 15, 300),
@@ -194,8 +253,9 @@ def load_config(path):
         decimal_setting(raw, "estimated_taker_fee_fraction", "0.0005", "0", "0.05"), slip,
         decimal_setting(raw, "minimum_notional_usdt", "10", "0.01", "100000"),
         decimal_setting(raw, "daily_loss_fraction", "0.05", "0.0001", "1"),
-        decimal_setting(raw, "position_stop_fraction", "0.05", "0.0001", "0.99"), ai, telegram, tuple(execution),
+        decimal_setting(raw, "position_stop_fraction", "0.05", "0.0001", "0.99"), ai, telegram, execution,
         local_ai_enabled=enabled(ai_raw, "local_paper_enabled", True),
         order_limit=decimal_setting(raw, "order_notional_fraction", "0.15", "0.0001", "20"),
         exit_policy=exit_policy,
     )
+    return replace(config, followers=load_followers(config, raw.get("followers", {}), path.parent))

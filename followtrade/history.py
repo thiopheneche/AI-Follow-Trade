@@ -10,13 +10,13 @@ from .pnl import PAPER_ACCOUNT_LABELS, precision
 
 
 PAGE_SIZE = 8
-SCOPES = {"all": "all", "paper": "paper", "demo": "demo", "live": "mainnet"}
-LABELS = {"all": "全部账户", **MODE_LABELS}
+SCOPES = {"exchange": "exchange", "all": "all", "paper": "paper", "demo": "demo", "live": "mainnet"}
+LABELS = {"exchange": "币安账户", "all": "全部账户", **MODE_LABELS}
 ACTIONS = {"increase": "开仓/加仓", "decrease": "减仓", "close": "平仓", "position_stop": "止损平仓",
            "daily_stop": "风控平仓"}
 STATUSES = {"FILLED": "已成交", "CHECKING": "待核对", "EXPIRED": "已过期", "EXPIRED_IN_MATCH": "撮合过期",
             "CANCELED": "已取消", "REJECTED": "已拒绝"}
-USAGE = "用法 /history [all|paper|demo|live] [页码]，例如 /history demo 2"
+USAGE = "用法 /history [exchange|all|paper|demo|live] [页码]，例如 /history demo 2"
 
 
 def order_pnl(account, row):
@@ -98,9 +98,9 @@ def format_record(row, zone, result=None, error=None):
     return "\n".join(lines)
 
 
-def trade_history(store, execution, argument, zone):
+def trade_history(store, execution, argument, zone, *, command="/history"):
     parts = argument.lower().split()
-    selected = parts.pop(0) if parts and parts[0] in SCOPES else "all"
+    selected = parts.pop(0) if parts and parts[0] in SCOPES else "exchange"
     if parts and (len(parts) != 1 or not parts[0].isascii() or not parts[0].isdigit()
                   or len(parts[0]) > 9 or int(parts[0]) < 1):
         return USAGE
@@ -115,7 +115,7 @@ def trade_history(store, execution, argument, zone):
         "SELECT o.mode, o.rowid, o.mode, o.time, s.symbol, s.leg, o.action, o.executed, o.price, NULL, NULL, "
         "o.client_id, o.side, o.status, o.failure, p.filled_at, p.amounts "
         "FROM exchange_orders o JOIN signals s ON s.identity=o.signal "
-        "LEFT JOIN exchange_order_pnl p ON p.client_id=o.client_id WHERE ? IN ('all',o.mode)) "
+        "LEFT JOIN exchange_order_pnl p ON p.client_id=o.client_id WHERE ? IN ('all','exchange',o.mode)) "
         "SELECT * FROM history ORDER BY time DESC, scope, seq DESC LIMIT ? OFFSET ?",
         (scope, scope, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
     ).fetchall()
@@ -155,7 +155,7 @@ def trade_history(store, execution, argument, zone):
                for row in rows[:PAGE_SIZE]]
     pages = []
     if page > 1:
-        pages.append(f"上一页 /history {selected} {page - 1}")
+        pages.append(f"上一页 {command} {selected} {page - 1}")
     if len(rows) > PAGE_SIZE:
-        pages.append(f"下一页 /history {selected} {page + 1}")
+        pages.append(f"下一页 {command} {selected} {page + 1}")
     return "\n\n".join([title, *records, *pages])

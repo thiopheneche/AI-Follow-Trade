@@ -83,7 +83,7 @@ def binance_pnl(account, start, now):
     return "\n".join(lines)
 
 
-def pnl_report(store, accounts, execution, now, zone):
+def pnl_report(store, accounts, execution, now, zone, *, include_exchange=True):
     stamp = datetime.fromtimestamp(now / 1000, zone)
     start = int(stamp.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
     sections = [
@@ -92,9 +92,10 @@ def pnl_report(store, accounts, execution, now, zone):
         *paper_pnl(store, accounts, start, now),
     ]
     configured = {account.mode: account for account in execution}
-    for mode in BASE_URLS:
-        if mode in configured:
-            sections.append(binance_pnl(configured[mode], start, now))
-        else:
-            sections.append(f"【{MODE_LABELS[mode]}】未绑定")
+    if include_exchange:
+        for mode in BASE_URLS:
+            if mode in configured:
+                sections.append(binance_pnl(configured[mode], start, now))
+            else:
+                sections.append(f"【{MODE_LABELS[mode]}】未绑定")
     return "\n\n".join(sections)

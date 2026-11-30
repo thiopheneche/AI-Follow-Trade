@@ -21,17 +21,32 @@
 
 用 BotFather 创建机器人并向它发送一条私聊消息。将 `getUpdates` 返回的 `message.chat.id` 填入 `telegram.chat_id`，通过环境变量 `FOLLOWTRADE_TELEGRAM_TOKEN` 提供 Bot Token。绑定后可接收成交、AI 决策、委托回报和未下单原因。
 
+本地模拟继续记账，成交和 AI 决策不主动推送。用 `/positions paper`、`/pnl paper`、`/history paper` 或 `/trades` 查询本地模拟。
+
 | 指令 | 用途 |
 | --- | --- |
-| `/status` | 查看跟踪目标、运行状态和各账户持仓 |
-| `/pnl` | 查看账户权益、浮动盈亏及今日已实现净额，按北京时间统计 |
-| `/history [all\|paper\|demo\|live] [页码]` | 按单查看成交量、均价、已实现盈亏和手续费 |
+| `/status`、`/positions` | 查看运行状态和币安 Demo／实盘持仓 |
+| `/pnl` | 查看币安账户权益、浮动盈亏及今日已实现净额，按北京时间统计 |
+| `/history [exchange\|all\|paper\|demo\|live] [页码]` | 查看逐单成交量、均价、已实现盈亏和手续费，默认只看币安账户 |
 | `/orders` | 查看币安委托和跟单跳过原因 |
 | `/trader <ID>` | 切换带单员，也支持币安带单详情链接 |
+| `/followers` | 查看并行跟踪的带单员和账户 |
 | `/paper`、`/demo`、`/live` | 选择新开仓使用本地模拟、币安 Demo 或实盘 |
 | `/help` | 查看全部指令 |
 
 切换带单员会等待旧仓位和委托处理完毕。切换执行账户只影响新开仓。
+
+## 并行跟单
+
+每位新增带单员使用独立的币安实盘子账户和 SQLite 数据库。要先监控成交，在 `config.json` 添加一条 `followers` 配置，例如 `"followers": {"second": {"portfolio_id": "1234567890"}}`。
+
+在 VPS 的交互式终端绑定新建子账户，将组合 ID 换成实际值。在提示时录入该子账户的 API Key 和 Secret。
+
+```sh
+python3 deploy/configure-binance.py mainnet --follower second --portfolio-id 1234567890
+```
+
+账户验证通过后，用 `/live @second` 开启新开仓，`/paper @second` 暂停新开仓并继续处理已有仓位。用 `/status @second`、`/pnl @second`、`/history @second` 和 `/orders @second` 查看该账户。删除带单员配置前，先暂停新开仓并确认仓位和委托已经结清。
 
 ## 可选配置
 

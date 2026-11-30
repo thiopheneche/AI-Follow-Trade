@@ -17,8 +17,10 @@ import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from followtrade.binance import BASE_URLS, Futures, credentials_prefix
-from followtrade.clients import BinanceAPIError, ServiceError
+from followtrade.clients import BinanceAPIError, BinanceFeed, ServiceError
+from followtrade.config import FOLLOWER_NAME
 from private_config import with_environment, write_private
+from probe import ProbeError, portfolio_id
 
 
 SERVICE = ["systemctl", "--user"]
@@ -36,8 +38,16 @@ def secret(prompt):
 
 def restart():
     subprocess.run([*SERVICE, "restart", UNIT], check=True)
-    time.sleep(2)
-    subprocess.run([*SERVICE, "is-active", "--quiet", UNIT], check=True)
+    for _ in range(25):
+        pid = subprocess.check_output([*SERVICE, "show", UNIT, "-p", "MainPID", "--value"], text=True).strip()
+        if pid != "0":
+            log = subprocess.check_output(["journalctl", "--user", "-u", UNIT, f"_PID={pid}",
+                                           "-n", "30", "--no-pager", "-o", "cat"], text=True)
+            if "Order poll interval:" in log:
+                subprocess.run([*SERVICE, "is-active", "--quiet", UNIT], check=True)
+                return
+        time.sleep(1)
+    raise subprocess.TimeoutExpired(UNIT, 25)
 
 
 @contextmanager
@@ -66,21 +76,45 @@ def validate(client, mode):
         client.test_order()
 
 
-def configure(mode):
+def configure(mode, follower=None, target=None):
     if not sys.stdin.isatty():
         raise SystemExit("请通过 ssh -t 在交互终端中运行。")
     root = Path.home() / ".config" / "ai-follow-trade"
     settings_path, env_path = root / "config.json", root / "secrets.env"
     original_settings = settings_path.read_text(encoding="utf-8-sig")
     settings = json.loads(original_settings)
-    database = Path(settings.get("database", "state/paper.sqlite3"))
+    if follower:
+        profiles = settings.setdefault("followers", {})
+        profile = profiles.setdefault(follower, {})
+        existing_target = profile.get("portfolio_id")
+        if existing_target and target and portfolio_id(existing_target) != target:
+            raise SystemExit("该名称已有固定带单员，请为新的带单员使用另一个名称。")
+        target = target or existing_target
+        if target is None:
+            raise SystemExit("首次添加带单员，请提供 --portfolio-id。")
+        target = portfolio_id(target)
+        configured = [settings.get("portfolio_id", "5075281354358777856")]
+        configured.extend(other["portfolio_id"] for name, other in profiles.items() if name != follower)
+        if target in map(portfolio_id, configured):
+            raise SystemExit("该带单员已经配置。")
+        try:
+            name = BinanceFeed(target).trader_name(require_active=True)
+        except ProbeError as error:
+            raise SystemExit(f"币安暂无法验证该带单员 · {error}") from None
+        print(f"带单员 {name}（{target}）", flush=True)
+        profile["portfolio_id"] = target
+        database = Path(profile.get("database", f"state/followers/{follower}.sqlite3"))
+    else:
+        profile = settings
+        database = Path(settings.get("database", "state/paper.sqlite3"))
     if not database.is_absolute():
         database = root / database
     if database.exists():
         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
             route = db.execute("SELECT value FROM settings WHERE key='execution.mode'").fetchone()
             if route and route[0] == mode:
-                raise SystemExit("请先在 Telegram 发送 /paper，或切换至另一个账户，再更新此账户密钥。")
+                command = f"/paper @{follower}" if follower else "/paper"
+                raise SystemExit(f"请先在 Telegram 发送 {command}，再更新此账户密钥。")
             for table, extra in (("exchange_positions", ""), ("exchange_orders", " AND status='CHECKING'")):
                 if (db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone()
                         and db.execute(f"SELECT 1 FROM {table} WHERE mode=?" + extra, (mode,)).fetchone()):
@@ -94,7 +128,7 @@ def configure(mode):
     if strategy not in ("ai", "fixed") or (strategy == "ai" and default != "ai"):
         raise SystemExit("请填写已启用的 ai 或 fixed 策略。")
     route_config = {"strategy": strategy}
-    existing = settings.get("execution", {}).get(mode, {})
+    existing = profile.get("execution", {}).get(mode, {})
     for name in ("max_entry_deviation_fraction", "max_initial_leverage"):
         if name in existing:
             route_config[name] = existing[name]
@@ -108,9 +142,9 @@ def configure(mode):
             raise SystemExit("预算须为 1 到 10,000,000 USDT。") from None
         route_config["budget_usdt"] = str(budget) if budget is not None else None
     original_env = env_path.read_text(encoding="utf-8") if env_path.exists() else None
-    prefix = credentials_prefix(mode)
+    prefix = credentials_prefix(mode, follower)
     values = {prefix + "KEY": key, prefix + "SECRET": password}
-    settings.setdefault("execution", {})[mode] = route_config
+    profile.setdefault("execution", {})[mode] = route_config
     try:
         write_private(env_path, with_environment(original_env, values))
         write_private(settings_path, json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
@@ -123,13 +157,22 @@ def configure(mode):
             write_private(env_path, original_env)
         restored = subprocess.run([*SERVICE, "restart", UNIT], check=False)
         raise SystemExit("已恢复原配置。" if restored.returncode == 0 else "已恢复原配置，请检查服务状态。") from None
-    print(f"{mode} 已绑定。去 Telegram 发送 /{'demo' if mode == 'demo' else 'live'} 选择此账户。")
+    command = f"/live @{follower}" if follower else ("/demo" if mode == "demo" else "/live")
+    print(f"{mode} 已绑定。去 Telegram 发送 {command} 选择此账户。")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=BASE_URLS)
+    parser.add_argument("--follower", help="name of the additional trader")
+    parser.add_argument("--portfolio-id", type=portfolio_id, help="Binance lead portfolio for a new follower")
+    args = parser.parse_args()
+    if args.follower is not None:
+        if args.mode != "mainnet" or args.follower == "primary" or not FOLLOWER_NAME.fullmatch(args.follower):
+            parser.error("--follower requires mainnet and a lowercase name starting with a letter")
+    elif args.portfolio_id is not None:
+        parser.error("--portfolio-id requires --follower")
     try:
-        configure(parser.parse_args().mode)
+        configure(args.mode, args.follower, args.portfolio_id)
     except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
         raise SystemExit("录入已中止，请使用 SSH 交互终端重试。") from None

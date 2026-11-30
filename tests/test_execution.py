@@ -463,9 +463,12 @@ class ExecutionTest(TestCase):
         with patch.object(Futures, "signed", autospec=True, side_effect=signed), \
                 patch("followtrade.telegram.now_ms", return_value=now):
             reply = Telegram.reply(self.store, ("fixed",), "/pnl", self.cfg.execution)
+            paper = Telegram.reply(self.store, ("fixed",), "/pnl", self.cfg.execution, argument="paper")
         self.assertIn("11-18 00:01:00（北京时间）", reply)
-        self.assertIn("【本地模拟 · 固定策略】\nUSDT ｜ 权益 1004.0000 · 浮动盈亏 +4.0000", reply)
-        self.assertIn("已实现 +10.0000 · 手续费 -0.2500 · 今日净额 +9.7500", reply)
+        self.assertNotIn("本地模拟", reply)
+        self.assertIn("【本地模拟 · 固定策略】\nUSDT ｜ 权益 1004.0000 · 浮动盈亏 +4.0000", paper)
+        self.assertIn("已实现 +10.0000 · 手续费 -0.2500 · 今日净额 +9.7500", paper)
+        self.assertNotIn("币安 Demo", paper)
         self.assertIn("BTC ｜ 权益 0.00200000", reply)
         self.assertIn("已实现 +12.0000 · 手续费 -2.0000 · 资金费 -3.0000 · 今日净额 +7.0000", reply)
         self.assertIn("USDC ｜ 已实现 +0.0000 · 手续费 +0.0000 · 资金费 +0.1250 · 今日净额 +0.1250", reply)

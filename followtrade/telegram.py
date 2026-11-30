@@ -1,4 +1,5 @@
 from argparse import ArgumentTypeError
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import logging
@@ -9,7 +10,7 @@ from probe import ProbeError, portfolio_id
 
 from .binance import BASE_URLS, Futures, MODE_LABELS, as_decimal
 from .clients import BinanceFeed, ServiceError, request_json
-from .execution import choose_mode, exchange_positions, format_entry_skip, format_exchange_order, mode_status
+from .execution import choose_mode, format_entry_skip, format_exchange_order, mode_status
 from .history import trade_history
 from .pnl import pnl_report
 from .store import Store, now_ms
@@ -20,21 +21,24 @@ PUSH_BATCH_SIZE = 12
 COMMAND_MAX_AGE_MS = 300_000
 TRADER_PREVIEW_MS = 300_000
 MODE_COMMANDS = {"/paper": "paper", "/demo": "demo", "/live": "mainnet"}
+FOLLOWER_COMMANDS = {"/status", "/mode", "/positions", "/pnl", "/history", "/orders", *MODE_COMMANDS}
 COMMAND_HELP = (
     "Bot 操作指令\n"
     "/func · /help · /start  查看指令列表\n"
-    "/status  查看运行状态、模拟账户权益和币安 Demo／实盘仓位\n"
-    "/pnl  查看账户权益、浮动盈亏和今日净盈亏\n"
-    "/history [all|paper|demo|live] [页码]  查看逐单成交和盈亏\n"
-    "/positions  查看模拟持仓和 Bot 已核对的币安持仓\n"
+    "/status  查看运行状态和币安 Demo／实盘仓位\n"
+    "/pnl  查看币安账户权益、浮动盈亏和今日净盈亏 · /pnl paper 查本地盘\n"
+    "/history [exchange|all|paper|demo|live] [页码]  查看逐单成交和盈亏\n"
+    "/positions  查看币安仓位 · /positions paper 查本地盘\n"
     "/trades  查看最近的本地模拟成交\n"
     "/orders  查看最近的币安委托及跟单跳过原因\n"
     "/trader  查看或切换目标带单员 · /trader <ID> · /trader cancel\n"
+    "/followers  查看并行跟踪的带单员 · /status @名称 查看指定账户\n"
     "/mode  查看新开仓去向和已绑定的币安账户\n\n"
     "切换新开仓去向\n"
     "/paper  本地模拟\n"
     "/demo  币安 Demo（虚拟资金）\n"
-    "/live  币安正式账户（真实资金）\n\n"
+    "/live  币安正式账户（真实资金）\n"
+    "/live @名称  开启该带单员的实盘 · /paper @名称 暂停该账户新开仓\n\n"
     "已提交委托和已有持仓继续在原账户处理。"
 )
 
@@ -188,41 +192,44 @@ class Telegram:
                 store.db.execute("DELETE FROM telegram_lead_fills WHERE signal = ?", (row["identity"],))
         return len(pending) == PUSH_BATCH_SIZE
 
-    def push_exchange_orders(self, store, stop):
+    def push_exchange_orders(self, store, stop, prefix=""):
         pending = store.db.execute(
-            "SELECT o.*, s.symbol FROM exchange_orders o JOIN signals s ON s.identity=o.signal "
+            "SELECT o.*,s.symbol,s.portfolio FROM exchange_orders o JOIN signals s ON s.identity=o.signal "
             "WHERE o.notified=0 AND o.status<>'CHECKING' ORDER BY o.rowid LIMIT ?", (PUSH_BATCH_SIZE,),
         ).fetchall()
         for row in pending:
             if stop.is_set():
                 return False
-            self.send(format_exchange_order(row))
+            trader = f"{store.trader_label(row['portfolio'])}\n" if prefix and row["portfolio"] else ""
+            self.send(prefix + trader + format_exchange_order(row))
             with store.transaction():
                 store.db.execute("UPDATE exchange_orders SET notified=1 WHERE client_id=?", (row["client_id"],))
         return len(pending) == PUSH_BATCH_SIZE
 
-    def push_entry_skips(self, store, stop):
+    def push_entry_skips(self, store, stop, prefix=""):
         pending = store.db.execute(
-            "SELECT q.account,q.signal,j.result,s.symbol,s.leg,s.time,s.first_seen FROM telegram_entry_skips q "
+            "SELECT q.account,q.signal,j.result,s.symbol,s.leg,s.time,s.first_seen,s.portfolio FROM telegram_entry_skips q "
             "JOIN jobs j ON j.account=q.account AND j.signal=q.signal JOIN signals s ON s.identity=q.signal "
             "ORDER BY q.rowid LIMIT ?", (PUSH_BATCH_SIZE,),
         ).fetchall()
         for row in pending:
             if stop.is_set():
                 return False
-            self.send(format_skipped_entry(row))
+            trader = f"{store.trader_label(row['portfolio'])}\n" if prefix and row["portfolio"] else ""
+            self.send(prefix + trader + format_skipped_entry(row))
             with store.transaction():
                 store.db.execute("DELETE FROM telegram_entry_skips WHERE account=? AND signal=?",
                                  (row["account"], row["signal"]))
         return len(pending) == PUSH_BATCH_SIZE
 
-    def push_ai_decisions(self, store, stop):
-        pending = store.db.execute("SELECT account,signal,message FROM telegram_ai_decisions ORDER BY rowid LIMIT ?",
+    def push_ai_decisions(self, store, stop, prefix=""):
+        pending = store.db.execute("SELECT account,signal,message FROM telegram_ai_decisions "
+                                   "WHERE account IN ('demo','mainnet') ORDER BY rowid LIMIT ?",
                                    (PUSH_BATCH_SIZE,)).fetchall()
         for row in pending:
             if stop.is_set():
                 break
-            self.send(row["message"])
+            self.send(prefix + row["message"])
             with store.transaction():
                 store.db.execute("DELETE FROM telegram_ai_decisions WHERE account=? AND signal=?",
                                  (row["account"], row["signal"]))
@@ -293,12 +300,12 @@ class Telegram:
             queued += "\n币安未返回该组合最近 5 分钟的成交。"
         return queued
 
-    def handle_message(self, store, accounts, execution, text, sent_at):
+    def handle_message(self, store, accounts, execution, text, sent_at, *, follower=None, reserved_traders=None):
         parts = text.split(maxsplit=1)
         command = parts[0].split("@", 1)[0].lower() if parts else ""
         argument = parts[1].strip() if len(parts) == 2 else ""
         now = now_ms()
-        waiting = now <= int(store.get("telegram.trader_input_until", 0))
+        waiting = follower is None and now <= int(store.get("telegram.trader_input_until", 0))
         taking_input = waiting and bool(text.strip()) and not command.startswith("/")
         if (command in MODE_COMMANDS or command == "/trader" or taking_input) and now - sent_at * 1000 > COMMAND_MAX_AGE_MS:
             return "切换指令已过期，请重新发送。"
@@ -307,17 +314,17 @@ class Telegram:
                 store.put("telegram.trader_input_until", now + COMMAND_MAX_AGE_MS)
             return self.trader_status(store) + "\n请在 5 分钟内发送组合 ID 或带单详情链接。也可以直接发送 /trader <ID>。"
         if command != "/trader" and not taking_input:
-            reply = self.reply(store, accounts, command, execution, argument=argument)
+            reply = self.reply(store, accounts, command, execution, argument=argument, follower=follower)
             if command in ("/mode", "/status") and self.risk_config is not None:
                 cfg = self.risk_config
-                if not cfg.position_limits_enabled("ai"):
-                    reply += "\nAI 仓位与杠杆由模型判断 · 策略上限已关闭\n币安档位、可用保证金和价格保护继续生效"
-                label = "固定盘限额" if not cfg.position_limits_enabled("ai") else "仓位限额"
-                reply += (f"\n{label}（名义金额／权益）· 单笔 {cfg.order_limit:.0%} · "
-                          f"单标的 {cfg.symbol_limit:.0%} · 全账户 {cfg.gross_limit:.0%}"
-                          f"\n{'固定盘保证金占用上限' if label == '固定盘限额' else '保证金占用上限'} {cfg.margin_limit:.0%}")
+                if any(account.strategy == "ai" and not cfg.position_limits_enabled("ai") for account in execution):
+                    reply += "\nAI 仓位与杠杆由模型判断，受币安档位、账户杠杆上限、可用保证金和价格保护约束"
+                if any(cfg.position_limits_enabled(account.strategy) for account in execution):
+                    reply += (f"\n启用限额的币安策略（名义金额／权益）· 单笔 {cfg.order_limit:.0%} · "
+                              f"单标的 {cfg.symbol_limit:.0%} · 全账户 {cfg.gross_limit:.0%}"
+                              f" · 保证金占用上限 {cfg.margin_limit:.0%}")
                 if cfg.exit_policy == "leader_only":
-                    reply += "\n退出：只跟随带单员减仓／全平 · 本地自动止损已关闭"
+                    reply += "\n退出：只跟随带单员减仓／全平"
                 else:
                     reply += f"\n退出：带单员信号及本地保护 · 单仓价格止损 {cfg.position_stop:.0%} · 日亏损保护 {cfg.daily_loss:.0%}"
             return reply
@@ -328,6 +335,8 @@ class Telegram:
                 target = portfolio_id(value)
             except ArgumentTypeError:
                 return "请输入币安合约带单组合 ID 或带单详情链接。"
+            if reserved_traders and target in reserved_traders:
+                return f"该带单员已在 @{reserved_traders[target]} 中跟踪。"
         with store.transaction():
             store.db.execute("DELETE FROM settings WHERE key='telegram.trader_input_until'")
         if cancel:
@@ -336,35 +345,55 @@ class Telegram:
             return "没有待处理的切换。"
         return self.request_trader(store, target)
 
+    def dispatch(self, store, accounts, execution, followers, text, sent_at):
+        parts = text.split(maxsplit=2)
+        command = parts[0].split("@", 1)[0].lower() if parts else ""
+        if command in MODE_COMMANDS and len(parts) > 1 and (len(parts) != 2 or not parts[1].startswith("@")):
+            return f"用法 {command} 或 {command} @名称"
+        if command == "/followers":
+            lines = [f"主带单员 · {self.resolve_trader_label(store, store.active_trader())}"]
+            for name, (source, profile) in followers.items():
+                trader = self.resolve_trader_label(source, profile.portfolio)
+                route = "实盘" if source.get("execution.mode") == "mainnet" else "仅监控"
+                lines.append(f"@{name} · {trader} · {route} · /status @{name}")
+            return "\n".join(lines)
+        if command in FOLLOWER_COMMANDS and len(parts) >= 2 and parts[1].startswith("@"):
+            name = parts[1][1:].lower()
+            if name not in followers:
+                return f"未找到 @{name}。可用 /followers 查看名单。"
+            if command == "/demo":
+                return "额外带单员支持独立实盘子账户。可用 /followers 查看状态。"
+            source, profile = followers[name]
+            scoped_text = " ".join([parts[0], *parts[2:]])
+            reply = self.handle_message(source, (), profile.execution, scoped_text, sent_at, follower=name)
+            return f"@{name} · {source.trader_label(profile.portfolio)}\n{reply}"
+        reply = self.handle_message(store, accounts, execution, text, sent_at,
+                                    reserved_traders={profile.portfolio: name for name, (_, profile) in followers.items()})
+        return reply + "\n其他带单员用 /followers 查看。" if command == "/status" and followers else reply
+
     def serve(self, config, accounts, stop):
-        store = Store(config.database, config.portfolio, config.starting, accounts)
-        try:
+        with ExitStack() as connections:
+            store = Store(config.database, config.portfolio, config.starting, accounts)
+            connections.callback(store.db.close)
+            followers = {}
+            for name, profile in config.followers:
+                source = Store(profile.database, profile.portfolio, profile.starting, ())
+                connections.callback(source.db.close)
+                followers[name] = source, profile
             cursor = int(store.get("telegram.next_update", 0))
-            last_fill = store.get("telegram.last_fill")
-            if last_fill is None:
-                with store.transaction():
-                    last_fill = store.db.execute("SELECT COALESCE(MAX(id),0) FROM fills").fetchone()[0]
-                    store.put("telegram.last_fill", last_fill)
+            sources = [("primary", store), *((name, source) for name, (source, _) in followers.items())]
             while not stop.is_set():
                 try:
                     self.push_trader_notification(store)
                     has_backlog = False
-                    if self.config.push_fills:
-                        has_backlog = self.push_lead_fills(store, stop)
-                    has_backlog = self.push_ai_decisions(store, stop) or has_backlog
-                    if self.config.push_fills:
-                        has_backlog = self.push_exchange_orders(store, stop) or has_backlog
-                        has_backlog = self.push_entry_skips(store, stop) or has_backlog
-                        pending = store.db.execute("SELECT * FROM fills WHERE id>? ORDER BY id LIMIT ?",
-                                                   (int(last_fill), PUSH_BATCH_SIZE)).fetchall()
-                        for row in pending:
-                            if stop.is_set():
-                                return
-                            self.send(format_fill(row))
-                            with store.transaction():
-                                store.put("telegram.last_fill", row["id"])
-                            last_fill = row["id"]
-                        has_backlog = has_backlog or len(pending) == PUSH_BATCH_SIZE
+                    for name, source in sources:
+                        if self.config.push_fills:
+                            has_backlog = self.push_lead_fills(source, stop) or has_backlog
+                        prefix = f"[{name}]\n" if followers else ""
+                        has_backlog = self.push_ai_decisions(source, stop, prefix) or has_backlog
+                        if self.config.push_fills:
+                            has_backlog = self.push_exchange_orders(source, stop, prefix) or has_backlog
+                            has_backlog = self.push_entry_skips(source, stop, prefix) or has_backlog
                     if stop.is_set():
                         break
                     updates = self.call("getUpdates", {"offset": cursor, "timeout": 0 if has_backlog else 8, "limit": 20,
@@ -377,7 +406,7 @@ class Telegram:
                         text = message.get("text")
                         if chat.get("type") == "private" and chat.get("id") == self.config.chat_id and isinstance(text, str):
                             self.send_reply(
-                                self.handle_message(store, accounts, config.execution, text, message.get("date", 0))
+                                self.dispatch(store, accounts, config.execution, followers, text, message.get("date", 0))
                             )
                         cursor = update["update_id"] + 1
                         with store.transaction():
@@ -385,31 +414,34 @@ class Telegram:
                 except (ServiceError, sqlite3.OperationalError):
                     logging.warning("Telegram temporarily unavailable")
                     stop.wait(12)
-        finally:
-            store.db.close()
-
     @staticmethod
-    def reply(store, accounts, command, execution=(), *, argument=""):
+    def reply(store, accounts, command, execution=(), *, argument="", follower=None):
         if command in ("/func", "/help", "/start"):
             return COMMAND_HELP
         if command == "/trader":
             return Telegram.trader_status(store)
         if command in MODE_COMMANDS:
-            return choose_mode(store, execution, MODE_COMMANDS[command])
+            return choose_mode(store, execution, MODE_COMMANDS[command], paper_enabled=follower is None)
         if command == "/mode":
-            return mode_status(store, execution) + "\n/paper 本地模拟 · /demo 币安 Demo · /live 币安正式账户"
+            actions = (f"/paper @{follower} 暂停新开仓 · /live @{follower} 币安实盘" if follower else
+                       "/paper 本地模拟 · /demo 币安 Demo · /live 币安正式账户")
+            return mode_status(store, execution, paper_enabled=follower is None) + "\n" + actions
         if command == "/orders":
             return recent_exchange_results(store)
         if command == "/pnl":
-            return pnl_report(store, accounts, execution, now_ms(), UTC_PLUS_8)
+            selected = argument.lower()
+            if selected not in ("", "paper", "all"):
+                return "用法 /pnl [paper|all]"
+            return pnl_report(store, accounts if selected else (), execution, now_ms(), UTC_PLUS_8,
+                              include_exchange=selected != "paper")
         if command == "/history":
-            return trade_history(store, execution, argument, UTC_PLUS_8)
+            return trade_history(store, execution, argument, UTC_PLUS_8,
+                                 command=f"/history @{follower}" if follower else "/history")
         if command == "/status":
             source = store.get("feed_status", "等待轮询")
-            quotes = store.get("quote_status", "等待行情")
             close = store.get("close_status", "等待轮询")
-            lines = [Telegram.trader_status(store), mode_status(store, execution),
-                     f"信号源 {source}", f"全平 {close}", f"行情 {quotes}"]
+            lines = [Telegram.trader_status(store), mode_status(store, execution, paper_enabled=follower is None),
+                     f"信号源 {source}", f"全平 {close}"]
             signal = store.db.execute("SELECT time, first_seen FROM signals "
                                       "WHERE action='increase' AND portfolio=? AND time>=? "
                                       "ORDER BY first_seen DESC, time DESC LIMIT 1",
@@ -417,15 +449,13 @@ class Telegram:
             if signal:
                 age = (signal["first_seen"] - signal["time"]) // 1000
                 lines.append(f"最近入场信号首次观测时距订单更新 {age} 秒（含冷启动）")
-            with store.db:
-                for account in accounts:
-                    _, equity, gross, margin, positions = store.snapshot(account)
-                    stale = any(now_ms() - p[4] > 30_000 for p in positions)
-                    suffix = "（部分报价过期）" if stale else ""
-                    lines.append(f"{account} 权益 {equity:.2f} | 敞口 {gross:.2f} | 保证金估计 {margin:.2f} USDT{suffix}")
             lines.extend(["", binance_position_status(store, execution)])
             return "\n".join(lines)
         if command == "/positions":
+            if argument.lower() != "paper":
+                return binance_position_status(store, execution)
+            if not accounts:
+                return "此带单员未配置本地模拟盘"
             lines = ["模拟持仓"]
             for account in accounts:
                 *_, positions = store.snapshot(account)
@@ -436,9 +466,6 @@ class Telegram:
                     lines.append(f"{account} {position['symbol']} {position['leg']} {position['leverage']}x "
                                  f"数量 {quantity:.8g} 均价 {entry:.7g} 报价 {mark:.7g} "
                                  f"浮盈亏 {pnl:+.2f} USDT（{stamp}）")
-            tracked = exchange_positions(store)
-            if tracked:
-                lines.extend(["币安持仓（按已核对成交）", *tracked])
             return "\n".join(lines)
         if command == "/trades":
             rows = store.db.execute("SELECT * FROM fills ORDER BY id DESC LIMIT 8").fetchall()

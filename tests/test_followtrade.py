@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from followtrade.__main__ import OrderTask, Runner, collect
+from followtrade.binance import ExecutionAccount
 from followtrade.clients import BinanceFeed, Model, PartialPosition, Quote, ServiceError, Signal
 from followtrade.config import AIConfig, ConfigError, TelegramConfig, load_config
 from followtrade.paper import PaperEngine
@@ -122,7 +123,8 @@ class PaperTest(unittest.TestCase):
         self.assertLessEqual(gross, equity * self.cfg.order_limit)
         self.assertLessEqual(gross, equity * self.cfg.symbol_limit)
         self.assertLessEqual(margin, equity * self.cfg.margin_limit)
-        self.assertIn(SYMBOL, Telegram.reply(self.store, ("ai",), "/positions"))
+        self.assertNotIn(SYMBOL, Telegram.reply(self.store, ("ai",), "/positions"))
+        self.assertIn(SYMBOL, Telegram.reply(self.store, ("ai",), "/positions", argument="paper"))
         self.assertIn("10x", Telegram.reply(self.store, ("ai",), "/trades"))
 
     def test_risk_defaults_and_explicit_settings_are_loaded(self):
@@ -169,13 +171,14 @@ class PaperTest(unittest.TestCase):
         self.assertTrue(cfg.position_limits_enabled("fixed"))
         self.assertIsNone(cfg.execution[0].budget)
         bot = Telegram(TelegramConfig("123:fake", 1, True), risk_config=cfg)
-        reply = bot.handle_message(self.store, ("fixed",), (), "/mode", 0)
-        self.assertIn("策略上限已关闭", reply)
-        self.assertIn("固定盘保证金占用上限 40%", reply)
+        reply = bot.handle_message(self.store, ("fixed",), cfg.execution, "/mode", 0)
+        self.assertIn("AI 仓位与杠杆由模型判断", reply)
+        self.assertNotIn("保证金占用上限 40%", reply)
 
     def test_telegram_displays_effective_risk_limits(self):
         bot = Telegram(TelegramConfig("123:fake", 1, True), risk_config=self.cfg)
-        reply = bot.handle_message(self.store, ("fixed",), (), "/mode", 0)
+        demo = ExecutionAccount("demo", "key", "secret", D(1000), "fixed")
+        reply = bot.handle_message(self.store, ("fixed",), (demo,), "/mode", 0)
         self.assertIn("单笔 15% · 单标的 60% · 全账户 300%", reply)
         self.assertIn("保证金占用上限 40%", reply)
 
@@ -242,7 +245,6 @@ class PaperTest(unittest.TestCase):
         bot = Telegram(TelegramConfig("123:fake", 1, True), risk_config=cfg)
         reply = bot.handle_message(self.store, ("fixed",), (), "/mode", 0)
         self.assertIn("只跟随带单员减仓／全平", reply)
-        self.assertIn("本地自动止损已关闭", reply)
         path.write_text('{"exit_policy":"unknown"}', encoding="utf-8")
         with self.assertRaises(ConfigError):
             load_config(path)
