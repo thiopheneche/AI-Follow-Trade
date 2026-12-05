@@ -69,6 +69,71 @@ class ExecutionTest(TestCase):
             "markPrice": "100", "notional": str(D(quantity) * 100), "initialMargin": "50",
         }]
 
+    def test_verified_manual_reduction_resumes_following_and_closes_only_the_remainder(self):
+        choose_mode(self.store, self.cfg.execution, "demo")
+        initial = self.observe("before-external-reduction")
+        self.trader.tick(self.store)
+        entry = self.orders[-1]
+        after = D(entry["quantity"]) - D(".5")
+        self.set_position(after)
+        self.client.position_risk.return_value = self.client.account.return_value[1]
+        self.client.trades_between.side_effect = Futures.trades_between.__get__(self.client)
+        self.client.signed.side_effect = self.external_close_reply(entry, initial.time, ".5")
+
+        self.trader.tick(self.store)
+        self.trader.tick(self.store)
+        self.assertEqual(len(self.orders), 1)
+        positions = self.trader.owned(self.store)
+        self.assertEqual(D(positions[SYMBOL]["quantity"]), after)
+        self.assertEqual(D(positions[SYMBOL]["lead_quantity"]), D(10))
+        self.assertEqual(self.store.db.execute(
+            "SELECT before_quantity,after_quantity,order_ids FROM exchange_manual_reductions"
+        ).fetchone()[:], (entry["quantity"], str(after), "22"))
+
+        self.observe("lead-close-after-manual", action="close", opened=initial.time)
+        self.trader.tick(self.store)
+        self.assertEqual(len(self.orders), 2)
+        self.assertEqual((D(self.orders[-1]["quantity"]), self.orders[-1]["reduceOnly"]), (after, "true"))
+        self.assertFalse(self.trader.owned(self.store))
+
+    def test_unexplained_position_discrepancy_cannot_change_the_ledger_or_place_orders(self):
+        choose_mode(self.store, self.cfg.execution, "demo")
+        initial = self.observe("before-mismatch")
+        self.trader.tick(self.store)
+        entry = self.orders[-1]
+        after = D(entry["quantity"]) - D(".5")
+        self.set_position(after)
+        self.client.position_risk.return_value = self.client.account.return_value[1]
+        self.client.trades_between.side_effect = Futures.trades_between.__get__(self.client)
+        self.observe("other-symbol-while-mismatched", symbol="BTCUSDT")
+        for amount, reduce_only, error in ((".4", True, "成交数量无法解释"), (".5", False, "无法确认外部委托仅减仓")):
+            with self.subTest(amount=amount, reduce_only=reduce_only):
+                self.client.signed.side_effect = self.external_close_reply(entry, initial.time, amount, reduce_only)
+                with self.assertRaisesRegex(ServiceError, error):
+                    self.trader.tick(self.store)
+                self.assertEqual(len(self.orders), 1)
+                self.assertEqual(self.trader.owned(self.store)[SYMBOL]["quantity"], entry["quantity"])
+                self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM exchange_manual_reductions").fetchone()[0], 0)
+
+    def external_close_reply(self, entry, stamp, quantity, reduce_only=True):
+        def signed(route, method="GET", **params):
+            if route == "/fapi/v1/userTrades":
+                self.assertEqual(method, "GET")
+                self.assertEqual(params["startTime"], stamp - 2)
+                return [{"symbol": SYMBOL, "id": 42, "orderId": 22, "time": stamp - 1, "side": "SELL",
+                         "positionSide": "BOTH", "qty": quantity}]
+            if route == "/fapi/v1/order" and method == "GET":
+                if "origClientOrderId" in params:
+                    self.assertEqual(params["origClientOrderId"], entry["newClientOrderId"])
+                    return {"symbol": SYMBOL, "orderId": 21, "clientOrderId": entry["newClientOrderId"],
+                            "status": "FILLED", "side": "BUY", "positionSide": "BOTH",
+                            "executedQty": entry["quantity"], "updateTime": stamp - 2}
+                self.assertEqual(params["orderId"], 22)
+                return {"symbol": SYMBOL, "orderId": 22, "clientOrderId": "manual", "side": "SELL",
+                        "positionSide": "BOTH", "reduceOnly": reduce_only, "executedQty": quantity}
+            return self.exchange_request(route, method, **params)
+        return signed
+
     def test_routing_keeps_existing_exits_on_original_account(self):
         self.observe("paper-only")
         self.assertFalse(self.store.pending("demo"))

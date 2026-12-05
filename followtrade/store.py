@@ -77,6 +77,11 @@ CREATE TABLE IF NOT EXISTS exchange_positions (
     opened INTEGER NOT NULL, last_entry INTEGER NOT NULL, entry_signal TEXT NOT NULL REFERENCES signals(identity),
     lead_quantity TEXT NOT NULL, PRIMARY KEY (mode, symbol)
 );
+CREATE TABLE IF NOT EXISTS exchange_manual_reductions (
+    mode TEXT NOT NULL, symbol TEXT NOT NULL, last_trade_id INTEGER NOT NULL, trade_time INTEGER NOT NULL,
+    before_quantity TEXT NOT NULL, after_quantity TEXT NOT NULL, order_ids TEXT NOT NULL, observed_at INTEGER NOT NULL,
+    PRIMARY KEY (mode, symbol, last_trade_id)
+);
 """
 
 

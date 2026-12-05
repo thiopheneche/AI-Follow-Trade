@@ -114,6 +114,22 @@ class Futures:
             raise ServiceError("Binance returned an invalid position response")
         return positions
 
+    def trades_between(self, symbol, start, end):
+        limit = 1000
+        week_ms = 7 * 24 * 60 * 60 * 1000
+        while start <= end:
+            right = min(end, start + week_ms - 1)
+            rows = self.signed("/fapi/v1/userTrades", symbol=symbol, startTime=start, endTime=right, limit=limit)
+            if not isinstance(rows, list) or len(rows) >= limit or any(
+                not isinstance(row, dict) or row.get("symbol") != symbol
+                or type(row.get("time")) is not int or not start <= row["time"] <= right
+                or type(row.get("id")) is not int or row["id"] <= 0
+                or type(row.get("orderId")) is not int or row["orderId"] <= 0 for row in rows
+            ):
+                raise ServiceError(f"{symbol} 币安成交明细不完整或格式异常")
+            yield from rows
+            start = right + 1
+
     def check_mode(self):
         mode = self.signed("/fapi/v1/accountConfig")
         if not isinstance(mode, dict):

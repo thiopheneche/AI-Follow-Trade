@@ -164,6 +164,97 @@ class ExchangeAccount:
         return {row["symbol"]: row for row in store.db.execute(
             "SELECT * FROM exchange_positions WHERE mode=?", (self.mode,))}
 
+    def _verify_manual_reduction(self, store, position, remaining):
+        symbol = position["symbol"]
+        last_order = store.db.execute(
+            "SELECT o.client_id,o.side,o.executed FROM exchange_orders o JOIN signals s ON s.identity=o.signal "
+            "WHERE o.mode=? AND s.symbol=? AND o.time>=? AND CAST(o.executed AS REAL)>0 "
+            "ORDER BY o.time DESC,o.rowid DESC LIMIT 1",
+            (self.mode, symbol, position["opened"]),
+        ).fetchone()
+        if not last_order:
+            raise ServiceError(f"{symbol} 仓位不一致，缺少可核对的 Bot 成交")
+        order = self.client.signed("/fapi/v1/order", symbol=symbol, origClientOrderId=last_order["client_id"])
+        if (not isinstance(order, dict) or order.get("clientOrderId") != last_order["client_id"]
+                or order.get("symbol") != symbol or order.get("side") != last_order["side"]
+                or order.get("positionSide") != "BOTH" or order.get("status") not in FINAL
+                or type(order.get("orderId")) is not int or order["orderId"] <= 0
+                or as_decimal(order.get("executedQty")) != Decimal(last_order["executed"])
+                or type(order.get("updateTime")) is not int or order["updateTime"] <= 0):
+            raise ServiceError(f"{symbol} 仓位不一致，最近的 Bot 委托无法核对")
+        previous = store.db.execute(
+            "SELECT trade_time,last_trade_id FROM exchange_manual_reductions WHERE mode=? AND symbol=? "
+            "ORDER BY trade_time DESC,last_trade_id DESC LIMIT 1", (self.mode, symbol)
+        ).fetchone()
+        after = max((order["updateTime"], 0), tuple(previous) if previous else (0, 0))
+        side = "SELL" if position["leg"] == "LONG" else "BUY"
+        trades, reductions = set(), {}
+        latest = after
+        for trade in self.client.trades_between(symbol, after[0], now_ms()):
+            cursor = trade["time"], trade["id"]
+            if cursor <= after or trade["orderId"] == order["orderId"]:
+                continue
+            quantity = as_decimal(trade.get("qty"))
+            if trade["id"] in trades or trade.get("positionSide") != "BOTH" or trade.get("side") != side or quantity <= 0:
+                raise ServiceError(f"{symbol} 仓位不一致，期间存在无法归属的成交")
+            trades.add(trade["id"])
+            order_id = trade["orderId"]
+            reductions[order_id] = reductions.get(order_id, ZERO) + quantity
+            latest = max(latest, cursor)
+        if sum(reductions.values(), ZERO) != Decimal(position["quantity"]) - remaining:
+            raise ServiceError(f"{symbol} 仓位不一致，成交数量无法解释实际差额")
+        for order_id, quantity in reductions.items():
+            external = self.client.signed("/fapi/v1/order", symbol=symbol, orderId=order_id)
+            client_id = external.get("clientOrderId") if isinstance(external, dict) else None
+            reduce_only = external.get("reduceOnly") if isinstance(external, dict) else None
+            if (not isinstance(client_id, str) or not client_id or client_id.startswith("ft-")
+                    or external.get("orderId") != order_id or external.get("symbol") != symbol
+                    or external.get("side") != side or external.get("positionSide") != "BOTH"
+                    or (reduce_only is not True and reduce_only != "true")
+                    or as_decimal(external.get("executedQty")) < quantity):
+                raise ServiceError(f"{symbol} 仓位不一致，无法确认外部委托仅减仓")
+        return (*latest, ",".join(map(str, sorted(reductions))))
+
+    def _reconcile_positions(self, store, owned, positions):
+        for symbol, pos in positions.items():
+            position = owned.get(symbol)
+            signed_qty = as_decimal(pos["positionAmt"])
+            if (not position or pos.get("positionSide") != "BOTH" or abs(signed_qty) > Decimal(position["quantity"])
+                    or (signed_qty > 0) != (position["leg"] == "LONG")):
+                raise ServiceError(f"{symbol} 币安仓位与 Bot 记录不一致，请检查账户")
+
+        adjustments = []
+        for symbol, position in owned.items():
+            remaining = abs(as_decimal(positions[symbol]["positionAmt"])) if symbol in positions else ZERO
+            if remaining < Decimal(position["quantity"]):
+                evidence = self._verify_manual_reduction(store, position, remaining)
+                adjustments.append((position, remaining, evidence))
+        if not adjustments:
+            return owned
+        refreshed = {row["symbol"]: (row.get("positionSide"), as_decimal(row["positionAmt"]))
+                     for row in self.client.position_risk() if as_decimal(row["positionAmt"])}
+        if refreshed != {symbol: (row.get("positionSide"), as_decimal(row["positionAmt"]))
+                         for symbol, row in positions.items()}:
+            raise ServiceError("核对外部减仓期间币安仓位发生变化，稍后重试")
+        with store.transaction():
+            current = self.owned(store)
+            for position, remaining, (trade_time, trade_id, order_ids) in adjustments:
+                symbol = position["symbol"]
+                if current.get(symbol) != position:
+                    raise ServiceError(f"{symbol} 账本在核对期间发生变化，稍后重试")
+                store.db.execute("INSERT INTO exchange_manual_reductions VALUES (?,?,?,?,?,?,?,?)",
+                                 (self.mode, symbol, trade_id, trade_time, position["quantity"], str(remaining),
+                                  order_ids, now_ms()))
+                if remaining:
+                    store.db.execute("UPDATE exchange_positions SET quantity=? WHERE mode=? AND symbol=?",
+                                     (str(remaining), self.mode, symbol))
+                else:
+                    store.db.execute("DELETE FROM exchange_positions WHERE mode=? AND symbol=?", (self.mode, symbol))
+        for position, remaining, _ in adjustments:
+            logging.info("External reduction reconciled mode=%s symbol=%s before=%s after=%s",
+                         self.mode, position["symbol"], position["quantity"], remaining)
+        return self.owned(store)
+
     def _complete(self, store, order, response):
         state = response["status"]
         if state not in FINAL:
@@ -422,15 +513,7 @@ class ExchangeAccount:
         self.client.check_mode()
         asset, raw_positions = self.client.account()
         positions = {row["symbol"]: row for row in raw_positions if as_decimal(row["positionAmt"])}
-        for symbol, pos in positions.items():
-            position = owned.get(symbol)
-            signed_qty = as_decimal(pos["positionAmt"])
-            if (not position or pos.get("positionSide") != "BOTH" or abs(signed_qty) != Decimal(position["quantity"])
-                    or (signed_qty > 0) != (position["leg"] == "LONG")):
-                raise ServiceError(f"{symbol} 币安仓位与 Bot 记录不一致，请检查账户")
-        missing = owned.keys() - positions.keys()
-        if missing:
-            raise ServiceError(f"{', '.join(sorted(missing))} 币安未返回 Bot 记录中的仓位，请检查账户")
+        owned = self._reconcile_positions(store, owned, positions)
         wallet = as_decimal(asset["walletBalance"])
         equity = wallet + as_decimal(asset["unrealizedProfit"])
         budget = self.account.budget
