@@ -6,6 +6,10 @@ import sqlite3
 from .clients import Signal
 
 
+# Binance position history can record the opening 1 ms after the first fill.
+LEAD_OPEN_TIME_TOLERANCE_MS = 1
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY, cash TEXT NOT NULL);
@@ -260,7 +264,8 @@ class Store:
         return self.db.execute(
             "SELECT 1 FROM signals WHERE portfolio=? AND symbol=? AND leg=? AND action='close' "
             "AND opened<=? AND time>=? LIMIT 1",
-            (signal.portfolio or self.active_trader(), signal.symbol, signal.leg, signal.time, signal.time),
+            (signal.portfolio or self.active_trader(), signal.symbol, signal.leg,
+             signal.time + LEAD_OPEN_TIME_TOLERANCE_MS, signal.time),
         ).fetchone() is not None
 
     def source_reduction_fraction(self, signal, follower_opened):
@@ -268,22 +273,24 @@ class Store:
         portfolio = signal.portfolio or self.active_trader()
         cycles = self.db.execute(
             "SELECT * FROM lead_partial_positions WHERE portfolio=? AND symbol=? AND leg=? "
-            "AND opened<=? AND updated>=?", (portfolio, signal.symbol, signal.leg, follower_opened, signal.time),
+            "AND opened<=? AND updated>=?",
+            (portfolio, signal.symbol, signal.leg, follower_opened + LEAD_OPEN_TIME_TOLERANCE_MS, signal.time),
         ).fetchall()
         if len(cycles) != 1:
             return None
         cycle = cycles[0]
+        replay_start = cycle["opened"] - LEAD_OPEN_TIME_TOLERANCE_MS
         gap = self.get("orders.gap")
         if gap:
             start, separator, end = gap.partition("–")
             if not separator or not start.isdecimal() or not end.isdecimal():
                 return None
-            if int(start) < cycle["updated"] and int(end) > cycle["opened"]:
+            if int(start) < cycle["updated"] and int(end) > replay_start:
                 return None
         rows = self.db.execute(
             "SELECT identity,time,action,quantity FROM signals WHERE portfolio=? AND symbol=? AND leg=? "
             "AND time BETWEEN ? AND ? AND action IN ('increase','decrease') ORDER BY time,rowid",
-            (portfolio, signal.symbol, signal.leg, cycle["opened"], cycle["updated"]),
+            (portfolio, signal.symbol, signal.leg, replay_start, cycle["updated"]),
         )
         balance = peak = closed_volume = Decimal(0)
         fraction = None

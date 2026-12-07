@@ -10,7 +10,7 @@ from .ai_decision import format_ai_decision
 from .binance import Futures, MODE_LABELS, as_decimal, rounded
 from .clients import BinanceAPIError, Model, ServiceError, Signal
 from .prior import prior_context
-from .store import Store, now_ms, utc_day
+from .store import LEAD_OPEN_TIME_TOLERANCE_MS, Store, now_ms, utc_day
 
 
 ZERO = Decimal(0)
@@ -574,7 +574,7 @@ class ExchangeAccount:
                             raise
                         result = str(error)
             elif (not position or position["leg"] != signal.leg or signal.time < position["last_entry"]
-                  or (signal.action == "close" and signal.opened > position["opened"])):
+                  or (signal.action == "close" and signal.opened > position["opened"] + LEAD_OPEN_TIME_TOLERANCE_MS)):
                 result = "no matching Binance position"
             else:
                 if signal.action == "close":

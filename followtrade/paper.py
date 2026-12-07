@@ -2,7 +2,7 @@ from decimal import Decimal
 
 from .clients import ServiceError
 from .prior import prior_context
-from .store import utc_day
+from .store import LEAD_OPEN_TIME_TOLERANCE_MS, utc_day
 
 
 ZERO = Decimal(0)
@@ -202,7 +202,8 @@ class PaperEngine:
                     result = self._entry(account, signal, quote, fraction, leverage, reason, now) if fraction else reason
             elif not position:
                 result = "no owned position"
-            elif signal.time < position["last_entry"] or (signal.action == "close" and signal.opened > position["opened"]):
+            elif (signal.time < position["last_entry"]
+                  or (signal.action == "close" and signal.opened > position["opened"] + LEAD_OPEN_TIME_TOLERANCE_MS)):
                 result = "closure does not match owned position"
             elif not quote:
                 return

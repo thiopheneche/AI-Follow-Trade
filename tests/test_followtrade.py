@@ -63,9 +63,9 @@ class PaperTest(unittest.TestCase):
         self.entry(opening)
         initial = D(self.store.positions("fixed")[0]["qty"])
         reduce = observed("reduce", action="decrease", at=NOW, qty="10")
-        close = observed("close", action="close", at=NOW + 1, opened=opening.time)
+        close = observed("close", action="close", at=NOW + 1, opened=opening.time + 1)
         self.store.ingest([reduce], ("fixed",), NOW, partial_positions=(
-            PartialPosition("leader-cycle", SYMBOL, reduce.leg, opening.time, reduce.time, D(20), D(10)),
+            PartialPosition("leader-cycle", SYMBOL, reduce.leg, opening.time + 1, reduce.time, D(20), D(10)),
         ))
         self.engine.process("fixed", reduce, {}, None, NOW)
         self.assertEqual(len(self.store.pending("fixed")), 1)

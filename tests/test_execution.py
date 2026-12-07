@@ -752,12 +752,12 @@ class ExecutionTest(TestCase):
         self.assertEqual(len(self.orders), 1)
         reduction = self.observe("source-reduce", action="decrease", quantity=D(5))
         self.store.ingest([], (), reduction.time, partial_positions=(
-            PartialPosition("leader-cycle", SYMBOL, reduction.leg, opening.time, reduction.time, D(10), D(5)),
+            PartialPosition("leader-cycle", SYMBOL, reduction.leg, opening.time + 1, reduction.time, D(10), D(5)),
         ))
         self.trader.tick(self.store)
         self.assertEqual(D(self.orders[-1]["quantity"]), initial / 2)
         self.set_position(D(self.trader.owned(self.store)[SYMBOL]["quantity"]))
-        self.observe("source-close", action="close", opened=opening.time)
+        self.observe("source-close", action="close", opened=opening.time + 1)
         self.trader.tick(self.store)
         self.assertEqual(len(self.orders), 3)
         self.assertEqual(self.orders[-1]["reduceOnly"], "true")
@@ -802,6 +802,28 @@ class ExecutionTest(TestCase):
         self.assertEqual(self.orders[-1]["quantity"], full_qty)
         self.assertFalse(self.trader.owned(self.store))
         self.assertFalse(self.store.pending("demo"))
+
+    def test_confirmed_close_distinguishes_a_one_ms_offset_from_a_later_cycle(self):
+        choose_mode(self.store, self.cfg.execution, "demo")
+        opening = self.observe("cycle-open")
+        self.trader.tick(self.store)
+        quantity = self.orders[0]["quantity"]
+        self.set_position(quantity)
+        different_close = Signal("later-cycle-closed", opening.time + 10, SYMBOL, "LONG", "close",
+                                 D(0), D(0), opening.time + 2)
+        self.store.ingest([different_close], (), now_ms(), execution_modes=self.modes)
+        self.assertFalse(self.store.has_source_close(opening))
+        self.trader.tick(self.store)
+        self.assertEqual(len(self.orders), 1)
+
+        matching_close = replace(different_close, identity="matched-close", opened=opening.time + 1)
+        self.store.ingest([matching_close], (), now_ms(), execution_modes=self.modes)
+        self.assertTrue(self.store.has_source_close(opening))
+        self.trader.tick(self.store)
+        self.assertEqual(len(self.orders), 2)
+        self.assertEqual(self.orders[-1]["quantity"], quantity)
+        self.assertEqual(self.orders[-1]["reduceOnly"], "true")
+        self.assertFalse(self.trader.owned(self.store))
 
     def test_leader_only_fresh_source_entry_is_not_blocked_by_old_auto_stop(self):
         choose_mode(self.store, self.cfg.execution, "demo")
